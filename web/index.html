@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
+  <div class="ambient-bg" aria-hidden="true"></div>
   <div class="app">
 
     <div class="sidebar-overlay" id="sidebarOverlay"></div>
@@ -14,10 +15,12 @@
     <!-- ========== 左侧边栏 ========== -->
     <aside class="sidebar" id="sidebar">
       <div class="brand-block">
-        <div class="brand-mark">AI</div>
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+        </div>
         <div>
           <strong>AI Platform</strong>
-          <span>AI平台</span>
+          <span>智能分析平台</span>
         </div>
       </div>
       <div class="sidebar-header">
@@ -79,7 +82,7 @@
               </button>
             </div>
             <div class="input-meta">
-              <span class="input-hint">请先在配置中心设置并启用模型</span>
+              <span class="input-hint">Enter 发送，Shift+Enter 换行</span>
               <span class="char-count" id="charCount">0 / 2000</span>
             </div>
           </div>
@@ -126,18 +129,14 @@
 
         <!-- ========== 模型配置面板 ========== -->
         <div class="modal-panel active" id="panel-model">
-          <div class="panel-desc">上方可选用管理员配置的平台模型（无需 Key）；也可自行添加个人模型。调用统一经 AI Gateway。</div>
+          <div class="panel-desc">选择已生效的路由策略或逻辑模型。密钥由 Gateway 托管，失效项不显示。</div>
           <div class="model-list" id="modelList"></div>
-          <button class="btn-add-model" id="addModelBtn">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-            添加自定义模型
-          </button>
         </div>
 
 
         <!-- ========== Gateway 管理（仅管理员） ========== -->
         <div class="modal-panel" id="panel-gateway" data-admin-only="1" hidden>
-          <div class="panel-desc">管理员配置平台逻辑模型、厂商密钥与 Gateway 路由策略。普通用户无此权限，聊天仍可使用自己的「模型配置」。</div>
+          <div class="panel-desc">管理员配置平台逻辑模型、厂商密钥与 Gateway 路由策略。普通用户无此权限，聊天请在「模型配置」中选择平台模型。</div>
 
           <nav class="perm-tabs" aria-label="Gateway 管理">
             <button class="perm-tab active" data-gateway-tab="models" type="button">逻辑模型</button>
@@ -150,35 +149,14 @@
               <div class="perm-panel-head">
                 <div>
                   <h3>逻辑模型</h3>
-                  <p>平台级 model_id → 上游模型；用户侧可只认逻辑名或路由名。</p>
+                  <p>把已配置厂商下的上游模型映射成平台逻辑 ID。保存后需测试连接通过，才能点「生效」出现在模型配置中。</p>
                 </div>
                 <div class="perm-toolbar">
                   <button class="btn-secondary" id="gatewayAdminRefreshModelsBtn" type="button">刷新</button>
-                </div>
-              </div>
-              <div class="authz-grant-form" style="margin-bottom:12px">
-                <div class="authz-grant-form__row">
-                  <div class="form-group">
-                    <label class="form-label" for="gwModelId">逻辑 ID</label>
-                    <input class="form-input" id="gwModelId" placeholder="deepseek-chat">
-                  </div>
-                  <div class="form-group">
-                    <label class="form-label" for="gwModelDisplay">显示名</label>
-                    <input class="form-input" id="gwModelDisplay" placeholder="DeepSeek Chat">
-                  </div>
-                </div>
-                <div class="authz-grant-form__row">
-                  <div class="form-group">
-                    <label class="form-label" for="gwModelProvider">厂商</label>
-                    <select class="form-select" id="gwModelProvider"></select>
-                  </div>
-                  <div class="form-group">
-                    <label class="form-label" for="gwModelUpstream">上游模型名</label>
-                    <input class="form-input" id="gwModelUpstream" placeholder="deepseek-chat">
-                  </div>
-                </div>
-                <div class="authz-grant-form__actions">
-                  <button class="btn-primary" id="gwModelCreateBtn" type="button">新增逻辑模型</button>
+                  <button class="btn-add-model" id="addGatewayModelBtn" type="button">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                    新增逻辑模型
+                  </button>
                 </div>
               </div>
               <div id="gatewayAdminModelsList" class="authz-perm-list">
@@ -192,27 +170,14 @@
               <div class="perm-panel-head">
                 <div>
                   <h3>路由策略</h3>
-                  <p>如 cheap / quality / default：按顺序尝试逻辑模型（失败可 fallback）。</p>
+                  <p>按顺序尝试逻辑模型，失败则 fallback。失效后聊天侧不再展示该策略。</p>
                 </div>
-                <button class="btn-secondary" id="gatewayAdminRefreshRoutesBtn" type="button">刷新</button>
-              </div>
-              <div class="authz-grant-form" style="margin-bottom:12px">
-                <div class="authz-grant-form__row">
-                  <div class="form-group">
-                    <label class="form-label" for="gwRouteName">策略名</label>
-                    <input class="form-input" id="gwRouteName" placeholder="cheap">
-                  </div>
-                  <div class="form-group">
-                    <label class="form-label" for="gwRouteDesc">说明</label>
-                    <input class="form-input" id="gwRouteDesc" placeholder="低成本优先">
-                  </div>
-                </div>
-                <div class="form-group">
-                  <label class="form-label" for="gwRouteModels">逻辑模型列表（逗号分隔，靠前优先）</label>
-                  <input class="form-input" id="gwRouteModels" placeholder="deepseek-chat, qwen-turbo">
-                </div>
-                <div class="authz-grant-form__actions">
-                  <button class="btn-primary" id="gwRouteCreateBtn" type="button">新增 / 覆盖策略</button>
+                <div class="perm-toolbar">
+                  <button class="btn-secondary" id="gatewayAdminRefreshRoutesBtn" type="button">刷新</button>
+                  <button class="btn-add-model" id="addGatewayRouteBtn" type="button">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                    新增策略
+                  </button>
                 </div>
               </div>
               <div id="gatewayAdminRoutesList" class="authz-perm-list">
@@ -226,9 +191,15 @@
               <div class="perm-panel-head">
                 <div>
                   <h3>厂商密钥</h3>
-                  <p>服务端加密存储；配置后逻辑模型 / 路由即可不依赖用户个人 Key。</p>
+                  <p>从市场厂商列表新增，写入平台 Key，并可选接入该厂商常用逻辑模型。</p>
                 </div>
-                <button class="btn-secondary" id="gatewayAdminRefreshProvidersBtn" type="button">刷新</button>
+                <div class="perm-toolbar">
+                  <button class="btn-secondary" id="gatewayAdminRefreshProvidersBtn" type="button">刷新</button>
+                  <button class="btn-add-model" id="addGatewayProviderBtn" type="button">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                    添加厂商
+                  </button>
+                </div>
               </div>
               <div id="gatewayAdminProvidersList" class="authz-perm-list">
                 <div class="doc-empty-hint">加载中…</div>
@@ -262,14 +233,48 @@
           </div>
         </div>
 
-        <!-- ========== 数据源接入面板 ========== -->
+        <!-- ========== 会话流转日志 ========== -->
+        <div class="modal-panel" id="panel-chat-trace">
+          <div class="panel-desc">按轮记录用户账号、会话 ID、输入输出，以及实际流转节点与各段耗时；点击一条可查看时序定位图。</div>
+          <div class="perm-panel-card">
+            <div class="perm-panel-head">
+              <div>
+                <h3>会话流转日志</h3>
+                <p>数据来自 chat_turn_logs；普通用户仅看本人，管理员可筛选全站。</p>
+              </div>
+              <div class="perm-toolbar chat-trace-toolbar">
+                <input class="ds-search-input" type="search" id="chatTraceSearch" placeholder="搜索内容 / 会话ID / requestId" style="min-width:200px">
+                <input class="ds-search-input" type="search" id="chatTraceConversationId" placeholder="会话 ID" style="min-width:140px">
+                <input class="ds-search-input admin-only-chat-trace" type="search" id="chatTraceUsername" placeholder="用户账号" style="min-width:100px" hidden>
+                <select class="form-select" id="chatTraceStatus" style="min-width:100px">
+                  <option value="">全部状态</option>
+                  <option value="ok">成功</option>
+                  <option value="error">失败</option>
+                </select>
+                <button class="btn-secondary" id="chatTraceRefreshBtn" type="button">刷新</button>
+              </div>
+            </div>
+            <div class="chat-trace-layout">
+              <div id="chatTraceList" class="authz-perm-list chat-trace-list">
+                <div class="doc-empty-hint">加载中…</div>
+              </div>
+              <div id="chatTraceDetail" class="chat-trace-detail">
+                <div class="doc-empty-hint">选择左侧一条日志，查看流转时序与耗时。</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ========== 数据接入面板 ========== -->
         <div class="modal-panel" id="panel-datasource">
-          <div class="panel-desc">配置数据库连接，数据源将用于 SQL 执行与报表数据查询。</div>
+          <div class="panel-desc">配置 HTTP 接口、CLI 命令或数据库等数据接入，并打上数据标签，便于 Agent 按领域匹配。</div>
 
           <div class="ds-filter-bar">
-            <input class="ds-search-input" type="text" id="dsSearchInput" placeholder="搜索数据源...">
+            <input class="ds-search-input" type="text" id="dsSearchInput" placeholder="搜索名称、命令或标签...">
             <select class="ds-type-filter" id="dsTypeFilter">
               <option value="">全部类型</option>
+              <option value="api">HTTP 接口</option>
+              <option value="cli">CLI 接入</option>
               <option value="mysql">MySQL</option>
               <option value="hive">Hive</option>
               <option value="spark">Spark</option>
@@ -277,6 +282,9 @@
               <option value="postgres">PostgreSQL</option>
               <option value="mongodb">MongoDB</option>
               <option value="clickhouse">ClickHouse</option>
+            </select>
+            <select class="ds-type-filter" id="dsTagFilter">
+              <option value="">全部标签</option>
             </select>
             <button class="btn-add-model" id="addDsBtn" type="button">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
@@ -540,12 +548,12 @@
 
         <!-- ========== Agent 管理面板 ========== -->
         <div class="modal-panel" id="panel-agent">
-          <div class="panel-desc">组合 Skill、知识库、数据源与工具策略。启用后可在对话页顶部选用；此处负责维护配置，不在此切换当前对话。</div>
+          <div class="panel-desc">组合 Skill、知识库、数据源与工具策略。可为 Agent 添加数据标签，对话时优先匹配同标签接口。</div>
 
           <div class="agent-panel-hero">
             <div>
               <div class="agent-panel-hero-title">我的 Agent</div>
-              <div class="agent-panel-hero-sub" id="agentListSummary">保存后请到对话页顶部选择要使用的 Agent</div>
+              <div class="agent-panel-hero-sub" id="agentListSummary">启用后即可在对话中使用</div>
             </div>
             <button class="btn-primary agent-create-btn" id="addAgentBtn" type="button">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
@@ -554,7 +562,10 @@
           </div>
 
           <div class="agent-toolbar">
-            <input class="ds-search-input" type="text" id="agentSearchInput" placeholder="搜索名称或说明...">
+            <input class="ds-search-input" type="text" id="agentSearchInput" placeholder="搜索名称、说明或标签...">
+            <select class="ds-type-filter" id="agentTagFilter">
+              <option value="">全部标签</option>
+            </select>
           </div>
 
           <div class="agent-card-list" id="agentList">
@@ -567,7 +578,7 @@
 
           <div class="agent-hint-card">
             <strong>配置关系</strong>
-            <span>Agent 只引用已有资源，不重复保存 API Key。模型 / Skill / MCP / 知识库仍在各自面板维护。</span>
+            <span>Agent 只引用已有资源，不重复保存 API Key。模型 / Skill / MCP / 知识库 / 沙箱仍在各自面板维护。</span>
           </div>
         </div>
 
@@ -636,7 +647,9 @@
                 <option value="">全部分类</option>
                 <option value="数据源">数据源</option>
                 <option value="知识库">知识库</option>
+                <option value="网页">网页</option>
                 <option value="流水线">流水线</option>
+                <option value="沙箱">沙箱</option>
               </select>
             </div>
             <div class="tool-list" id="toolBuiltinList"></div>
@@ -644,6 +657,64 @@
 
           <div class="add-model-footer" style="justify-content:flex-end;margin-top:8px;padding:0;border:0">
             <button class="btn-primary" id="saveToolSettingsBtn" type="button">保存 Tool 设置</button>
+          </div>
+        </div>
+
+        <!-- ========== 沙箱环境面板 ========== -->
+        <div class="modal-panel" id="panel-sandbox">
+          <div class="panel-desc">配置 Agent 查询后的二次计算环境。明细在受限 Python 中处理，合计结果再交给模型，避免口算和编造。</div>
+
+          <div class="kb-section">
+            <div class="kb-section-title">运行策略</div>
+            <div class="tool-setting-card">
+              <label class="tool-switch-row">
+                <span>
+                  <strong>启用沙箱</strong>
+                  <small>开启后，绑定了沙箱的 Agent 可在查询后调用 run_sandbox_code</small>
+                </span>
+                <input type="checkbox" id="sandboxEnabled">
+              </label>
+              <div class="form-row" style="gap:16px;margin-top:12px">
+                <div class="form-group" style="margin-bottom:0;flex:1">
+                  <label class="form-label" for="sandboxTimeout">超时（秒）</label>
+                  <input class="form-input" type="number" id="sandboxTimeout" min="5" max="120" value="30">
+                </div>
+                <div class="form-group" style="margin-bottom:0;flex:1">
+                  <label class="form-label" for="sandboxMemory">内存上限（MB）</label>
+                  <input class="form-input" type="number" id="sandboxMemory" min="64" max="1024" value="256">
+                  <div class="form-help">Windows / Linux 都可运行沙箱。内存硬限制仅 Linux 生效，Windows 靠超时保护</div>
+                </div>
+              </div>
+              <div class="form-group" style="margin-top:12px;margin-bottom:0">
+                <label class="form-label" for="sandboxMaxOutput">最大输出字符</label>
+                <input class="form-input" type="number" id="sandboxMaxOutput" min="2000" max="50000" value="20000" style="max-width:160px">
+              </div>
+              <label class="tool-switch-row" style="margin-top:12px">
+                <span>
+                  <strong>禁止联网</strong>
+                  <small>沙箱代码不能 import 网络库；不向子进程传递代理环境变量</small>
+                </span>
+                <input type="checkbox" id="sandboxDenyNetwork" checked>
+              </label>
+            </div>
+          </div>
+
+          <div class="kb-section">
+            <div class="kb-section-title">运行时</div>
+            <div class="tool-setting-card">
+              <div class="form-group" style="margin-bottom:0">
+                <label class="form-label">类型</label>
+                <input class="form-input" type="text" value="本地受限 Python（Windows / Linux 均可；隔离进程，无 import / 文件 / 网络）" disabled>
+              </div>
+              <div class="form-help" style="margin-top:8px">查询结果的完整 rows 注入沙箱；对话轨迹仍只展示样例。代码需把结论赋给 result。</div>
+            </div>
+          </div>
+
+          <div id="sandboxTestBanner" class="ds-test-result" hidden></div>
+
+          <div class="add-model-footer" style="justify-content:flex-end;margin-top:8px;padding:0;border:0;gap:8px">
+            <button class="btn-secondary" id="testSandboxBtn" type="button">探测沙箱</button>
+            <button class="btn-primary" id="saveSandboxSettingsBtn" type="button">保存沙箱配置</button>
           </div>
         </div>
 
@@ -1304,47 +1375,46 @@
   </div>
 
 
-  <!-- ========== 添加模型弹窗 ========== -->
-  <div class="modal-overlay" id="addModelModal">
+  <!-- ========== Gateway：添加市场厂商 ========== -->
+  <div class="modal-overlay" id="addGatewayProviderModal">
     <div class="app-dialog modal-add-model">
       <div class="app-dialog__header add-model-header">
         <div>
-          <span class="app-dialog__title">添加模型</span>
-          <span class="app-dialog__subtitle">接入第三方大模型并设为可用</span>
+          <span class="app-dialog__title">添加厂商</span>
+          <span class="app-dialog__subtitle">选择市场厂商，填写平台 Key，并勾选要接入的逻辑模型</span>
         </div>
-        <button class="modal-close" id="closeAddModel">
+        <button class="modal-close" id="closeAddGatewayProvider" type="button">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
       <div class="app-dialog__body add-model-body">
         <div class="form-group">
           <label class="form-label">选择厂商</label>
-          <div class="provider-grid" id="providerGrid"></div>
+          <div class="provider-grid" id="gwProviderGrid"></div>
         </div>
         <div class="form-group">
-          <label class="form-label">供应商名称</label>
-          <input class="form-input" type="text" id="modelProviderName" placeholder="选择厂商后自动填充，可修改">
-        </div>
-        <div class="form-group">
-          <label class="form-label">模型名称</label>
-          <select class="form-select" id="modelName"></select>
-          <input class="form-input" type="text" id="modelNameCustom" placeholder="输入自定义模型名称" hidden style="margin-top:8px">
-          <div class="form-help" id="modelNameHint">请先选择厂商，再从列表中选择该厂商模型</div>
-        </div>
-        <div class="form-group">
-          <label class="form-label">显示名称 <span style="color:var(--muted);font-weight:400">(可选)</span></label>
-          <input class="form-input" type="text" id="modelDisplayName" placeholder="用于界面显示，留空则用模型名称">
+          <label class="form-label">厂商标识</label>
+          <input class="form-input" type="text" id="gwProviderSlug" placeholder="选择厂商后自动填充，自定义可修改">
+          <div class="form-help">写入 model_providers.name，需唯一。已存在的厂商会更新 Key 而不会重复创建。</div>
         </div>
         <div class="form-group">
           <label class="form-label">官方连接 (Base URL)</label>
-          <input class="form-input" type="text" id="modelBaseUrl" placeholder="选择厂商后自动填充官方地址">
+          <input class="form-input" type="text" id="gwProviderBaseUrl" placeholder="选择厂商后自动填充官方地址">
+        </div>
+        <div class="form-group">
+          <label class="form-label">适配器</label>
+          <select class="form-select" id="gwProviderAdapter">
+            <option value="openai_compatible">OpenAI 兼容</option>
+            <option value="anthropic">Anthropic</option>
+            <option value="google">Google Gemini</option>
+          </select>
         </div>
         <div class="form-group">
           <label class="form-label">API Key</label>
           <input
             class="form-input secret-input"
             type="password"
-            id="modelApiKey"
+            id="gwProviderApiKey"
             placeholder="输入后仅以掩码保存展示，不可查看明文"
             autocomplete="new-password"
             spellcheck="false"
@@ -1353,14 +1423,111 @@
             data-lpignore="true"
             data-1p-ignore="true"
           >
-          <div class="form-help">出于安全考虑，API Key 不可显示、不可复制；如需更换请重新输入后保存。</div>
+          <div class="form-help">平台级密钥，加密存储。配置后用户聊天可只选逻辑模型，无需自带 Key。</div>
         </div>
-        <div class="add-model-test" id="addModelTestResult" hidden></div>
+        <div class="form-group">
+          <label class="form-label">接入逻辑模型</label>
+          <div class="gw-model-pick" id="gwProviderModels"></div>
+          <div class="gw-model-custom-row">
+            <input class="form-input" type="text" id="gwProviderModelCustom" placeholder="未列出的模型名，如 glm-4.6">
+            <button class="btn-secondary" id="gwProviderModelAddBtn" type="button">加入列表</button>
+          </div>
+          <div class="form-help">勾选后写入逻辑模型表，聊天和路由可直接使用这些 ID。</div>
+        </div>
+        <div class="add-model-test" id="addGatewayProviderTestResult" hidden></div>
       </div>
       <div class="app-dialog__footer add-model-footer">
-        <button class="btn-secondary" id="cancelAddModel">取消</button>
-        <button class="btn-ghost" id="testModelBtn" type="button">测试连接</button>
-        <button class="btn-primary" id="saveModelBtn">保存</button>
+        <button class="btn-secondary" id="cancelAddGatewayProvider" type="button">取消</button>
+        <button class="btn-ghost" id="testGatewayProviderBtn" type="button">测试连接</button>
+        <button class="btn-primary" id="saveGatewayProviderBtn" type="button">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========== Gateway：新增 / 编辑逻辑模型 ========== -->
+  <div class="modal-overlay" id="editGatewayModelModal">
+    <div class="app-dialog modal-add-model">
+      <div class="app-dialog__header add-model-header">
+        <div>
+          <span class="app-dialog__title" id="editGatewayModelTitle">新增逻辑模型</span>
+          <span class="app-dialog__subtitle" id="editGatewayModelSubtitle">从已配置厂商和下拉模型列表中选择</span>
+        </div>
+        <button class="modal-close" id="closeEditGatewayModel" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="app-dialog__body add-model-body">
+        <input type="hidden" id="gwModelEditId" value="">
+        <div class="form-group">
+          <label class="form-label" for="gwModelProvider">厂商</label>
+          <select class="form-select" id="gwModelProvider"></select>
+          <div class="form-help">选项来自「厂商密钥」里已添加的厂商。</div>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="gwModelUpstream">上游模型名</label>
+          <select class="form-select" id="gwModelUpstream"></select>
+          <input class="form-input" type="text" id="gwModelUpstreamCustom" placeholder="输入未列出的上游模型名" hidden style="margin-top:8px">
+          <div class="form-help" id="gwModelUpstreamHint">先选厂商，再从该厂商常用模型中选择。</div>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="gwModelId">逻辑 ID</label>
+          <input class="form-input" id="gwModelId" placeholder="deepseek-chat">
+          <div class="form-help" id="gwModelIdHint">聊天请求使用的名称。创建后不可修改。</div>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="gwModelDisplay">显示名</label>
+          <input class="form-input" id="gwModelDisplay" placeholder="DeepSeek Chat">
+          <div class="form-help">逻辑模型保存后默认未生效。请先测试连接，通过后才能在列表中点「生效」。</div>
+        </div>
+      </div>
+      <div class="app-dialog__footer add-model-footer">
+        <button class="btn-secondary" id="cancelEditGatewayModel" type="button">取消</button>
+        <button class="btn-ghost" id="testGatewayModelBtn" type="button" hidden>测试连接</button>
+        <button class="btn-primary" id="saveGatewayModelBtn" type="button">保存模型</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========== Gateway：新增 / 编辑路由策略 ========== -->
+  <div class="modal-overlay" id="editGatewayRouteModal">
+    <div class="app-dialog modal-add-model">
+      <div class="app-dialog__header add-model-header">
+        <div>
+          <span class="app-dialog__title" id="editGatewayRouteTitle">新增路由策略</span>
+          <span class="app-dialog__subtitle" id="editGatewayRouteSubtitle">按顺序尝试逻辑模型，失败自动 fallback</span>
+        </div>
+        <button class="modal-close" id="closeEditGatewayRoute" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="app-dialog__body add-model-body">
+        <input type="hidden" id="gwRouteEditId" value="">
+        <div class="form-group">
+          <label class="form-label" for="gwRouteName">策略名</label>
+          <input class="form-input" id="gwRouteName" placeholder="如 cheap / quality / default">
+          <div class="form-help" id="gwRouteNameHint">聊天请求里填写的路由名。创建后不可改名，避免调用方失效。</div>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="gwRouteDesc">说明</label>
+          <input class="form-input" id="gwRouteDesc" placeholder="低成本优先">
+        </div>
+        <div class="form-group">
+          <label class="form-label">逻辑模型（第 1 个优先）</label>
+          <div id="gwRouteModelPick"></div>
+          <div class="gw-model-custom-row">
+            <input class="form-input" type="text" id="gwRouteModelsExtra" placeholder="未列出的模型 ID">
+            <button class="btn-secondary" id="gwRouteModelAddBtn" type="button">加入列表</button>
+          </div>
+          <div class="form-help">用「上移 / 下移」调整 fallback 顺序：越靠前越先尝试。点下方模型或手动加入，会追加到末尾。</div>
+        </div>
+        <label class="gw-route-active">
+          <input type="checkbox" id="gwRouteActive" checked>
+          <span>保存后立即生效</span>
+        </label>
+      </div>
+      <div class="app-dialog__footer add-model-footer">
+        <button class="btn-secondary" id="cancelEditGatewayRoute" type="button">取消</button>
+        <button class="btn-primary" id="saveGatewayRouteBtn" type="button">保存策略</button>
       </div>
     </div>
   </div>
@@ -1482,7 +1649,7 @@
             <span class="agent-step">1</span>
             <div>
               <strong>基本信息</strong>
-              <small>名称用于对话页展示</small>
+              <small>启用后对话会使用该名称</small>
             </div>
           </div>
           <div class="agent-form-grid">
@@ -1495,9 +1662,18 @@
               <textarea class="form-textarea" id="agentDescription" rows="2" placeholder="一句话说明适用场景"></textarea>
             </div>
             <div class="form-group agent-field-span2">
-              <label class="form-label">基座模型</label>
-              <div class="agent-model-inherit" id="agentModelInheritHint">使用「模型配置」中的当前模型</div>
-              <div class="form-help">不单独配置；对话时自动沿用模型配置里设为当前的有效模型</div>
+              <label class="form-label" for="agentTagInput">数据标签 <span class="form-label-optional">(可选)</span></label>
+              <div class="data-tag-editor" id="agentTagEditor">
+                <div class="data-tag-chips" id="agentTagChips"></div>
+                <input class="form-input" id="agentTagInput" placeholder="输入后回车添加，如：成本" autocomplete="off">
+              </div>
+              <div class="data-tag-suggest-host" id="agentTagSuggest"></div>
+              <div class="form-help">与数据接口共用标签；对话时优先使用标签重叠的接口。</div>
+            </div>
+            <div class="form-group agent-field-span2">
+              <label class="form-label" for="agentModelSelect">基座模型</label>
+              <select class="form-select" id="agentModelSelect"></select>
+              <div class="form-help" id="agentModelHelp">为该 Agent 指定对话模型；选「沿用当前」则跟随模型配置里的当前模型</div>
             </div>
           </div>
         </section>
@@ -1573,6 +1749,13 @@
               </span>
               <input type="checkbox" id="agentAllowPipeline" checked>
             </label>
+            <label class="tool-switch-row">
+              <span>
+                <strong>允许沙箱二次计算</strong>
+                <small>查询后可在设置中的沙箱里对完整结果做合计 / 筛选</small>
+              </span>
+              <input type="checkbox" id="agentAllowSandbox" checked>
+            </label>
             <div class="agent-rounds-row">
               <label class="form-label" for="agentMaxRounds">最大工具轮数</label>
               <input class="form-input" type="number" id="agentMaxRounds" min="1" max="10" value="6">
@@ -1599,81 +1782,172 @@
 
   <!-- ========== 添加数据源弹窗 ========== -->
   <div class="modal-overlay" id="addDsModal">
-    <div class="app-dialog modal-add-model">
+    <div class="app-dialog modal-add-model modal-add-ds">
       <div class="app-dialog__header add-model-header">
         <div>
           <span class="app-dialog__title" id="addDsModalTitle">添加数据源</span>
-          <span class="app-dialog__subtitle" id="addDsModalSubtitle">保存连接信息，供查询与流水线使用</span>
+          <span class="app-dialog__subtitle" id="addDsModalSubtitle">配置 HTTP / CLI / 数据库接入，供对话查询使用</span>
         </div>
         <button class="modal-close" id="closeAddDs">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
-      <div class="app-dialog__body add-model-body">
-        <div class="form-group">
-          <label class="form-label">数据源类型</label>
-          <select class="form-select" id="dsType">
-            <option value="">-- 选择类型 --</option>
-            <option value="mysql">MySQL</option>
-            <option value="hive">Apache Hive</option>
-            <option value="spark">Apache Spark Thrift Server</option>
-            <option value="kafka">Apache Kafka</option>
-            <option value="postgres">PostgreSQL</option>
-            <option value="mongodb">MongoDB</option>
-            <option value="clickhouse">ClickHouse</option>
-            <option value="oracle">Oracle</option>
-            <option value="sqlserver">SQL Server</option>
-          </select>
-        </div>
-        <div class="form-group">
-          <label class="form-label">数据源名称</label>
-          <input class="form-input" type="text" id="dsName" placeholder="如：生产环境 MySQL">
-        </div>
-        <div class="form-group">
-          <label class="form-label">Host</label>
-          <input class="form-input" type="text" id="dsHost" placeholder="如：localhost 或 192.168.1.100">
-        </div>
-        <div class="form-row">
+      <div class="app-dialog__body add-model-body add-ds-body">
+        <div class="form-row add-ds-top-row">
           <div class="form-group">
-            <label class="form-label">端口</label>
-            <input class="form-input" type="number" id="dsPort" placeholder="3306">
+            <label class="form-label">类型</label>
+            <select class="form-select" id="dsType">
+              <option value="api">HTTP 接口</option>
+              <option value="cli">CLI 接入</option>
+              <option value="mysql">MySQL</option>
+              <option value="hive">Apache Hive</option>
+              <option value="spark">Apache Spark Thrift Server</option>
+              <option value="kafka">Apache Kafka</option>
+              <option value="postgres">PostgreSQL</option>
+              <option value="mongodb">MongoDB</option>
+              <option value="clickhouse">ClickHouse</option>
+              <option value="oracle">Oracle</option>
+              <option value="sqlserver">SQL Server</option>
+            </select>
           </div>
           <div class="form-group">
-            <label class="form-label">数据库名</label>
-            <input class="form-input" type="text" id="dsDatabase" placeholder="如：report_db">
-          </div>
-        </div>
-        <div class="form-row">
-          <div class="form-group">
-            <label class="form-label">用户名</label>
-            <input class="form-input" type="text" id="dsUser" placeholder="root">
-          </div>
-          <div class="form-group">
-            <label class="form-label">密码</label>
-            <input class="form-input" type="password" id="dsPassword" placeholder="????????">
+            <label class="form-label">名称</label>
+            <input class="form-input" type="text" id="dsName" placeholder="如：成本产品月表 / 本地导出脚本">
           </div>
         </div>
         <div class="form-group">
-          <label class="form-label">额外参数 <span style="color:var(--muted);font-weight:400">(可选)</span></label>
-          <input class="form-input" type="text" id="dsExtra" placeholder="如：useSSL=false&amp;serverTimezone=UTC">
+          <label class="form-label" for="dsTagInput">数据标签 <span class="form-label-optional">(可选)</span></label>
+          <div class="data-tag-editor" id="dsTagEditor">
+            <div class="data-tag-chips" id="dsTagChips"></div>
+            <input class="form-input" id="dsTagInput" placeholder="输入后回车添加，如：成本、月表" autocomplete="off">
+          </div>
+          <div class="data-tag-suggest-host" id="dsTagSuggest"></div>
+          <div class="form-help">给数据源打领域标签，可与 Agent 数据标签对齐。</div>
         </div>
-        <div class="form-group">
-          <label class="form-label">权限确认</label>
-          <label class="ds-perm-card" for="dsQueryOnly">
-            <input type="checkbox" id="dsQueryOnly" checked>
-            <span class="ds-perm-card__body">
-              <strong>仅查询权限</strong>
-              <small>开启后禁止对该库执行写入、同步装载与库内加工 SQL；对话与流水线中仅可查询。需要作为写入目标时请关闭此项。</small>
-            </span>
-          </label>
+        <div id="dsApiFields" class="add-ds-layout">
+          <section class="add-ds-basic">
+            <div class="add-ds-section-label">连接信息</div>
+            <div class="form-group">
+              <label class="form-label">接口目录</label>
+              <select class="form-select" id="dsCatalog">
+                <option value="dws_dac_cost_product_v2_m">成本产品月表 · dws_dac_cost_product_v2_m</option>
+                <option value="custom">自定义 HTTP JSON</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label">接口地址</label>
+              <input class="form-input" type="text" id="dsUrl" placeholder="http://script-govern.100credit.cn/rest/srm/costProduct">
+            </div>
+            <div class="form-group">
+              <label class="form-label">应用 token</label>
+              <input class="form-input" type="password" id="dsToken" placeholder="接口文档中的 token" autocomplete="off">
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label class="form-label">查询方式</label>
+                <select class="form-select" id="dsQueryType">
+                  <option value="page">page · 分页拉取全部（自动翻页，上限 50000）</option>
+                  <option value="all">all · 单次全量查询（上限 50000）</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="form-label">环境 <span class="form-label-optional">可选</span></label>
+                <input class="form-input" type="text" id="dsApiSource" placeholder="正式 / 预发">
+              </div>
+            </div>
+          </section>
+          <aside class="ds-api-schema" id="dsApiSchemaHint"></aside>
         </div>
-        <div class="form-group" id="dsKerberosGroup" style="display:none">
-          <label class="form-label">Kerberos 认证 <span style="color:var(--muted);font-weight:400">(可选)</span></label>
-          <textarea class="form-input" id="dsKerberos" rows="2" placeholder="krb5.conf 内容或路径..."></textarea>
+        <div id="dsCliFields" hidden>
+          <div class="add-ds-section-label">CLI 命令</div>
+          <div class="form-group">
+            <label class="form-label">命令</label>
+            <input class="form-input" type="text" id="dsCliCommand" placeholder="如：python / path/to/tool.exe / curl">
+          </div>
+          <div class="form-group">
+            <label class="form-label">参数 <span class="form-label-optional">可选，空格分隔，支持引号</span></label>
+            <input class="form-input" type="text" id="dsCliArgs" placeholder='如：-c "print([{\"ok\":1}])" 或 --month 202605'>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label">工作目录 <span class="form-label-optional">可选</span></label>
+              <input class="form-input" type="text" id="dsCliCwd" placeholder="如：D:\data\jobs">
+            </div>
+            <div class="form-group">
+              <label class="form-label">超时（秒）</label>
+              <input class="form-input" type="number" id="dsCliTimeout" min="1" max="300" value="60" placeholder="60">
+            </div>
+          </div>
+          <div class="form-group">
+            <label class="form-label">输出格式</label>
+            <select class="form-select" id="dsCliOutputFormat">
+              <option value="json_auto">自动解析 JSON / JSON Lines</option>
+              <option value="json_lines">JSON Lines（每行一个对象）</option>
+              <option value="text_lines">纯文本按行</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">环境变量 <span class="form-label-optional">可选，JSON 对象</span></label>
+            <textarea class="form-input" id="dsCliEnv" rows="3" placeholder='{"API_TOKEN":"xxx"}'></textarea>
+          </div>
+          <div class="form-group">
+            <label class="ds-perm-card" for="dsCliShell">
+              <input type="checkbox" id="dsCliShell">
+              <span class="ds-perm-card__body">
+                <strong>使用系统 Shell 执行</strong>
+                <small>默认关闭（更安全，按参数列表执行）。仅在需要管道/重定向时开启。</small>
+              </span>
+            </label>
+          </div>
+          <div class="form-help">标准输出优先按 JSON 数组/对象解析为表格；失败则按行返回。对话中通过 invoke_cli_datasource 调用。</div>
         </div>
-        <div class="form-group" id="dsJdbcGroup" style="display:none">
-          <label class="form-label">JDBC URL <span style="color:var(--muted);font-weight:400">(可选，覆盖以上配置)</span></label>
-          <input class="form-input" type="text" id="dsJdbcUrl" placeholder="jdbc:hive2://host:10000/default;auth=kerberos">
+        <div id="dsSqlFields" hidden>
+          <div class="form-group">
+            <label class="form-label">Host</label>
+            <input class="form-input" type="text" id="dsHost" placeholder="如：localhost 或 192.168.1.100">
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label">端口</label>
+              <input class="form-input" type="number" id="dsPort" placeholder="3306">
+            </div>
+            <div class="form-group">
+              <label class="form-label">数据库名</label>
+              <input class="form-input" type="text" id="dsDatabase" placeholder="如：report_db">
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label">用户名</label>
+              <input class="form-input" type="text" id="dsUser" placeholder="root">
+            </div>
+            <div class="form-group">
+              <label class="form-label">密码</label>
+              <input class="form-input" type="password" id="dsPassword" placeholder="????????">
+            </div>
+          </div>
+          <div class="form-group">
+            <label class="form-label">额外参数 <span style="color:var(--muted);font-weight:400">(可选)</span></label>
+            <input class="form-input" type="text" id="dsExtra" placeholder="如：useSSL=false&amp;serverTimezone=UTC">
+          </div>
+          <div class="form-group">
+            <label class="form-label">权限确认</label>
+            <label class="ds-perm-card" for="dsQueryOnly">
+              <input type="checkbox" id="dsQueryOnly" checked>
+              <span class="ds-perm-card__body">
+                <strong>仅查询权限</strong>
+                <small>开启后禁止对该库执行写入、同步装载与库内加工 SQL；对话与流水线中仅可查询。需要作为写入目标时请关闭此项。</small>
+              </span>
+            </label>
+          </div>
+          <div class="form-group" id="dsKerberosGroup" style="display:none">
+            <label class="form-label">Kerberos 认证 <span style="color:var(--muted);font-weight:400">(可选)</span></label>
+            <textarea class="form-input" id="dsKerberos" rows="2" placeholder="krb5.conf 内容或路径..."></textarea>
+          </div>
+          <div class="form-group" id="dsJdbcGroup" style="display:none">
+            <label class="form-label">JDBC URL <span style="color:var(--muted);font-weight:400">(可选，覆盖以上配置)</span></label>
+            <input class="form-input" type="text" id="dsJdbcUrl" placeholder="jdbc:hive2://host:10000/default;auth=kerberos">
+          </div>
         </div>
         <div class="add-model-test" id="addDsTestResult" hidden></div>
       </div>
@@ -1681,6 +1955,28 @@
         <button class="btn-secondary" id="cancelAddDs">取消</button>
         <button class="btn-ghost" id="testDsBtn">测试连接</button>
         <button class="btn-primary" id="saveDsBtn">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="dsTestModal">
+    <div class="app-dialog app-dialog--md modal-ds-test">
+      <div class="app-dialog__header add-model-header">
+        <div>
+          <span class="app-dialog__title" id="dsTestModalTitle">测试接口</span>
+          <span class="app-dialog__subtitle">填写真实查询参数。说明文字不要当参数；有业务数据且命中响应字段才通过</span>
+        </div>
+        <button class="modal-close" id="closeDsTest" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="app-dialog__body add-model-body">
+        <div class="ds-test-params" id="dsTestParams"></div>
+        <div class="ds-test-result" id="dsTestResult" hidden></div>
+      </div>
+      <div class="app-dialog__footer add-model-footer">
+        <button class="btn-secondary" id="cancelDsTest" type="button">取消</button>
+        <button class="btn-primary" id="runDsTestBtn" type="button">发起测试</button>
       </div>
     </div>
   </div>
@@ -1855,6 +2151,14 @@
   </div>
 
   <div class="modal-overlay login-overlay open" id="loginOverlay" aria-hidden="false">
+    <div class="login-shell">
+      <div class="login-hero">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+        </div>
+        <h1>AI 平台</h1>
+        <p>智能分析与知识协作</p>
+      </div>
     <div class="app-dialog app-dialog--md modal-add-model login-dialog" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
       <div class="app-dialog__header add-model-header">
         <div>
@@ -1904,6 +2208,7 @@
       <div class="app-dialog__footer add-model-footer">
         <button class="btn-primary" id="loginSubmitBtn" type="button">登录</button>
       </div>
+    </div>
     </div>
   </div>
 

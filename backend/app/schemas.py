@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class KnowledgeBaseBase(BaseModel):
@@ -110,13 +110,21 @@ class RetrievalResponse(BaseModel):
 class DataSourceBase(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     type: str = Field(min_length=1, max_length=64)
-    host: str = Field(min_length=1, max_length=255)
+    host: str = Field(min_length=1, max_length=500)
     port: str = ""
     database: str = ""
     username: str = ""
     password: str = ""
     extra: str = ""
+    tags: list[str] = Field(default_factory=list)
     query_only: bool = True
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _coerce_tags(cls, value):
+        from .services.data_tags import normalize_tags
+
+        return normalize_tags(value)
 
 
 class DataSourceCreate(DataSourceBase):
@@ -132,7 +140,17 @@ class DataSourceUpdate(BaseModel):
     username: str | None = None
     password: str | None = None
     extra: str | None = None
+    tags: list[str] | None = None
     query_only: bool | None = None
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _coerce_tags(cls, value):
+        from .services.data_tags import normalize_tags
+
+        if value is None:
+            return None
+        return normalize_tags(value)
 
 
 class DataSourceOut(BaseModel):
@@ -146,6 +164,7 @@ class DataSourceOut(BaseModel):
     database: str = ""
     username: str = ""
     extra: str = ""
+    tags: list[str] = Field(default_factory=list)
     query_only: bool = True
     status: str = "idle"
     last_error: str = ""
@@ -153,10 +172,27 @@ class DataSourceOut(BaseModel):
     updated_at: datetime | None = None
     has_password: bool = False
 
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _coerce_tags(cls, value):
+        from .services.data_tags import normalize_tags
+
+        return normalize_tags(value)
+
 
 class DataSourceQueryRequest(BaseModel):
     sql: str = Field(min_length=1)
     max_rows: int = Field(default=100, ge=1, le=500)
+
+
+class DataSourceInvokeRequest(BaseModel):
+    params: dict[str, Any] = Field(default_factory=dict)
+    max_rows: int = Field(default=100, ge=1, le=500)
+
+
+class DataSourceTestInvokeRequest(BaseModel):
+    params: dict[str, Any] = Field(default_factory=dict)
+    max_rows: int = Field(default=5, ge=1, le=50)
 
 
 class DataSourceTestRequest(BaseModel):
@@ -167,3 +203,4 @@ class DataSourceTestRequest(BaseModel):
     username: str = ""
     password: str = ""
     extra: str = ""
+    params: dict[str, Any] = Field(default_factory=dict)

@@ -63,6 +63,7 @@ const icon = {
   skill: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>',
   agent: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a4 4 0 0 1 4 4v1h1a3 3 0 0 1 0 6h-1v1a4 4 0 0 1-8 0v-1H7a3 3 0 0 1 0-6h1V6a4 4 0 0 1 4-4z"/><circle cx="9" cy="10" r="1"/><circle cx="15" cy="10" r="1"/></svg>',
   tool: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>',
+  sandbox: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/></svg>',
   api: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>',
   dataprocess: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>',
   permission: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
@@ -73,20 +74,22 @@ const icon = {
 const groups = {
   ai: [
     { id: 'model', label: '模型配置', icon: icon.model },
-    { id: 'datasource', label: '数据源接入', icon: icon.datasource },
+    { id: 'datasource', label: '数据接入', icon: icon.datasource },
     { id: 'kb', label: '知识库', icon: icon.kb },
   ],
   platform: [
     { id: 'agent', label: 'Agent 管理', icon: icon.agent, capability: 'agent' },
     { id: 'mcp', label: 'MCP 管理', icon: icon.mcp, capability: 'mcp' },
     { id: 'skill', label: 'Skill 管理', icon: icon.skill, capability: 'skill' },
-    { id: 'tool', label: 'Tool 设置', icon: icon.tool, capability: 'tool' },
-    { id: 'api', label: 'API 设置', icon: icon.api },
+        { id: 'tool', label: 'Tool 设置', icon: icon.tool, capability: 'tool' },
+        { id: 'sandbox', label: '沙箱环境', icon: icon.sandbox },
+        { id: 'api', label: 'API 设置', icon: icon.api },
   ],
   gov: [
     { id: 'dataprocess', label: '数据处理', icon: icon.dataprocess },
     { id: 'gateway', label: 'Gateway 管理', icon: icon.model, adminOnly: true },
     { id: 'gateway-usage', label: '用量统计', icon: icon.api },
+    { id: 'chat-trace', label: '会话流转', icon: icon.dataprocess },
     { id: 'permission', label: '权限与审计', icon: icon.permission },
     { id: 'authz', label: '授权管理', icon: icon.authz, adminOnly: true },
     { id: 'dataoutput', label: '数据输出', icon: icon.dataoutput },

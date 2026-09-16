@@ -18,7 +18,8 @@ try:
     from .pipeline_api import router as pipeline_router
     from .models import DataSource, KnowledgeBase, User
     from .services.knowledge import build_rag_context, retrieve
-    from .services.chat_agent import KnowledgeToolRef, McpToolRef, run_tool_chat
+    from .services.chat_agent import KnowledgeToolRef, McpToolRef, build_agent_tag_context, run_tool_chat
+    from .services.data_tags import normalize_tags
     from .services.scheduler import start_scheduler, stop_scheduler
     from .access_control import RESOURCE_DS, RESOURCE_KB, can_use_resource
     from .deps_auth import require_usable_user
@@ -34,7 +35,8 @@ except ImportError:
     from pipeline_api import router as pipeline_router
     from models import DataSource, KnowledgeBase, User
     from services.knowledge import build_rag_context, retrieve
-    from services.chat_agent import KnowledgeToolRef, McpToolRef, run_tool_chat
+    from services.chat_agent import KnowledgeToolRef, McpToolRef, build_agent_tag_context, run_tool_chat
+    from services.data_tags import normalize_tags
     from services.scheduler import start_scheduler, stop_scheduler
     from access_control import RESOURCE_DS, RESOURCE_KB, can_use_resource
     from deps_auth import require_usable_user
@@ -82,6 +84,16 @@ try:
 except ImportError:
     from gateway.router import router as gateway_router
 app.include_router(gateway_router)
+try:
+    from .sandbox_api import router as sandbox_router
+except ImportError:
+    from sandbox_api import router as sandbox_router
+app.include_router(sandbox_router)
+try:
+    from .chat_log_api import router as chat_log_router
+except ImportError:
+    from chat_log_api import router as chat_log_router
+app.include_router(chat_log_router)
 
 # Frontend static files (source + Vite dist under the same /static mount)
 _web_root = os.path.join(os.path.dirname(__file__), '..', '..', 'web')
@@ -192,6 +204,16 @@ class ChatToolConfig(BaseModel):
     enabledTools: Optional[List[str]] = None
     allowMcp: bool = False
     allowPipeline: bool = False
+    allowSandbox: bool = False
+
+
+class ChatSandboxConfig(BaseModel):
+    enabled: bool = False
+    timeoutSec: int = Field(default=30, ge=5, le=120)
+    memoryMb: int = Field(default=256, ge=64, le=1024)
+    allowNetwork: bool = False
+    maxOutputChars: int = Field(default=20000, ge=2000, le=50000)
+    pythonPath: str = ''
 
 
 class ChatSkill(BaseModel):
@@ -211,7 +233,12 @@ class ChatReq(BaseModel):
     dataSourceIds: Optional[List[int]] = None
     mcpServers: Optional[List[ChatMcpServer]] = None
     toolConfig: Optional[ChatToolConfig] = None
+    sandboxConfig: Optional[ChatSandboxConfig] = None
     skills: Optional[List[ChatSkill]] = None
+    agentId: Optional[str] = None
+    agentName: Optional[str] = None
+    agentTags: Optional[List[str]] = None
+    conversationId: Optional[str] = None
     embeddingApiKey: str = ''
     chromaApiKey: str = ''
     topK: Optional[int] = Field(default=None, ge=1, le=50)
@@ -234,6 +261,13 @@ async def chat(
     db: Session = Depends(get_db),
     user: User = Depends(require_usable_user),
 ):
+    import time
+
+    try:
+        from .services.chat_trace import TraceCollector, persist_chat_turn_log
+    except ImportError:
+        from services.chat_trace import TraceCollector, persist_chat_turn_log
+
     text = (req.message or '').strip()
     if not text:
         return JSONResponse({'error': '消息不能为空'}, status_code=400)
@@ -242,7 +276,7 @@ async def chat(
         return JSONResponse(
             {
                 'error': '未指定模型',
-                'answer': '请先在「配置中心 → 模型配置」中添加模型，并点击「设为当前」。',
+                'answer': '请先在「配置中心 → 模型配置」中选择平台模型，并点击「设为当前」。',
                 'sources': [],
             },
             status_code=400,
@@ -254,7 +288,7 @@ async def chat(
         return JSONResponse(
             {
                 'error': '缺少 API Key',
-                'answer': f'当前模型「{cfg.displayName or cfg.name}」未配置 API Key，请先在配置中心填写；或改用管理员配置的平台模型。',
+                'answer': f'当前模型「{cfg.displayName or cfg.name}」不可用。请在「配置中心 → 模型配置」中选择管理员配置的平台模型。',
                 'sources': [],
             },
             status_code=400,
@@ -263,11 +297,23 @@ async def chat(
         return JSONResponse(
             {
                 'error': '缺少 Base URL',
-                'answer': f'当前模型「{cfg.displayName or cfg.name}」未配置官方连接，请先在配置中心填写。',
+                'answer': f'当前模型「{cfg.displayName or cfg.name}」不可用。请在「配置中心 → 模型配置」中选择管理员配置的平台模型。',
                 'sources': [],
             },
             status_code=400,
         )
+
+    trace = TraceCollector()
+    t_wall = time.perf_counter()
+    request_id = getattr(request.state, 'request_id', '') or ''
+    conversation_id = (req.conversationId or '').strip()
+    label = cfg.displayName or cfg.name
+    provider_label = cfg.providerName or cfg.provider
+    answer = ''
+    sources: list = []
+    tool_traces: list = []
+    path = 'plain'
+    chat_log_id = None
 
     history = None
     if req.history:
@@ -277,7 +323,6 @@ async def chat(
             if m.role in ('user', 'assistant') and m.content
         ][-12:]
 
-    sources = []
     system_context = ''
     kb_refs: list[KnowledgeBaseChatRef] = []
     if req.knowledgeBases:
@@ -288,7 +333,6 @@ async def chat(
             ids.extend(int(item) for item in req.knowledgeBaseIds if item is not None)
         elif req.knowledgeBaseId is not None:
             ids.append(int(req.knowledgeBaseId))
-        # de-dupe while preserving order
         seen = set()
         for kb_id in ids:
             if kb_id in seen:
@@ -305,6 +349,7 @@ async def chat(
     if kb_refs:
         merged: list[dict] = []
         missing = []
+        trace.start('rag', '知识库检索', {'kbCount': len(kb_refs)})
         try:
             for ref in kb_refs:
                 knowledge_base = db.get(KnowledgeBase, ref.id)
@@ -324,13 +369,73 @@ async def chat(
                     merged.append(hit)
         except Exception as e:
             msg = str(e) or '知识库检索失败'
+            trace.end('rag', name='知识库检索', status='error', error=msg, detail={'kbCount': len(kb_refs)})
+            total_ms = int((time.perf_counter() - t_wall) * 1000)
+            row = persist_chat_turn_log(
+                db,
+                trace=trace,
+                user_id=user.id,
+                username=user.username or '',
+                conversation_id=conversation_id,
+                request_id=request_id,
+                input_message=text,
+                output_answer=f'知识库检索失败：{msg}',
+                status='error',
+                error=msg,
+                model=label,
+                provider=provider_label or '',
+                agent_id=req.agentId or '',
+                agent_name=req.agentName or '',
+                path='rag',
+                total_duration_ms=total_ms,
+            )
             return JSONResponse(
-                {'error': msg, 'answer': f'知识库检索失败：{msg}', 'sources': []},
+                {
+                    'error': msg,
+                    'answer': f'知识库检索失败：{msg}',
+                    'sources': [],
+                    'chatLogId': row.id if row else None,
+                    'flow': trace.to_list(),
+                    'totalDurationMs': total_ms,
+                },
                 status_code=502,
             )
         if missing and not merged and len(missing) == len(kb_refs):
+            trace.end(
+                'rag',
+                name='知识库检索',
+                status='error',
+                error='知识库不存在',
+                detail={'kbCount': len(kb_refs)},
+            )
+            total_ms = int((time.perf_counter() - t_wall) * 1000)
+            row = persist_chat_turn_log(
+                db,
+                trace=trace,
+                user_id=user.id,
+                username=user.username or '',
+                conversation_id=conversation_id,
+                request_id=request_id,
+                input_message=text,
+                output_answer='选择的知识库不存在或已删除。',
+                status='error',
+                error='知识库不存在',
+                model=label,
+                provider=provider_label or '',
+                agent_id=req.agentId or '',
+                agent_name=req.agentName or '',
+                path='rag',
+                total_duration_ms=total_ms,
+            )
             return JSONResponse(
-                {'error': '知识库不存在', 'answer': '选择的知识库不存在或已删除。', 'sources': []},
+                {
+                    'error': '知识库不存在',
+                    'answer': '选择的知识库不存在或已删除。',
+                    'sources': [],
+                    'chatLogId': row.id if row else None,
+                    'flow': trace.to_list(),
+                    'totalDurationMs': total_ms,
+                },
                 status_code=404,
             )
         merged.sort(key=lambda item: float(item.get('score') or 0), reverse=True)
@@ -338,6 +443,12 @@ async def chat(
         limit = min(20, max(per_kb, per_kb * len(kb_refs)))
         sources = merged[:limit]
         system_context = build_rag_context(sources)
+        trace.end(
+            'rag',
+            name='知识库检索',
+            status='ok',
+            detail={'kbCount': len(kb_refs), 'hitCount': len(sources)},
+        )
 
     datasource_ids: list[int] = []
     if req.dataSourceIds:
@@ -357,23 +468,57 @@ async def chat(
             if _can_use_ds(db, user, ds):
                 datasources.append(ds)
         if not datasources:
+            total_ms = int((time.perf_counter() - t_wall) * 1000)
+            row = persist_chat_turn_log(
+                db,
+                trace=trace,
+                user_id=user.id,
+                username=user.username or '',
+                conversation_id=conversation_id,
+                request_id=request_id,
+                input_message=text,
+                output_answer='选择的数据源不存在或已删除。',
+                status='error',
+                error='数据源不存在',
+                model=label,
+                provider=provider_label or '',
+                agent_id=req.agentId or '',
+                agent_name=req.agentName or '',
+                path='plain',
+                sources=sources,
+                total_duration_ms=total_ms,
+            )
             return JSONResponse(
-                {'error': '数据源不存在', 'answer': '选择的数据源不存在或已删除。', 'sources': sources},
+                {
+                    'error': '数据源不存在',
+                    'answer': '选择的数据源不存在或已删除。',
+                    'sources': sources,
+                    'chatLogId': row.id if row else None,
+                    'flow': trace.to_list(),
+                    'totalDurationMs': total_ms,
+                },
                 status_code=404,
             )
 
-    skill_context = build_skill_context(req.skills or [])
-    if skill_context:
-        system_context = (skill_context + ("\n\n" + system_context if system_context else "")).strip()
+    with trace.span('context', '组装上下文'):
+        skill_context = build_skill_context(req.skills or [])
+        if skill_context:
+            system_context = (skill_context + ("\n\n" + system_context if system_context else "")).strip()
+        agent_tags = normalize_tags(req.agentTags)
+        tag_context = build_agent_tag_context(agent_tags)
+        if tag_context:
+            system_context = (tag_context + ("\n\n" + system_context if system_context else "")).strip()
 
-    request_id = getattr(request.state, 'request_id', '') or ''
     is_admin = (user.role or '').strip().lower() == 'admin'
     try:
-        tool_traces: list = []
         tool_cfg = req.toolConfig
         tools_enabled = True if tool_cfg is None else bool(tool_cfg.enabled)
         allow_pipeline = bool(tool_cfg.allowPipeline) if tool_cfg else False
         allow_mcp = bool(tool_cfg.allowMcp) if tool_cfg else False
+        sandbox_cfg = req.sandboxConfig
+        sandbox_enabled = bool(sandbox_cfg.enabled) if sandbox_cfg else False
+        allow_sandbox = sandbox_enabled and bool(tool_cfg.allowSandbox) if tool_cfg else sandbox_enabled
+        sandbox_payload = sandbox_cfg.model_dump() if sandbox_cfg else {}
         enabled_tools = tool_cfg.enabledTools if tool_cfg else None
         max_rounds = tool_cfg.maxRounds if tool_cfg else 6
 
@@ -397,7 +542,22 @@ async def chat(
         want_kb_tool = bool(knowledge_tool_refs)
         want_pipeline = allow_pipeline
         want_mcp = allow_mcp and bool(mcp_refs)
-        use_tool_loop = tools_enabled and (want_sql or want_kb_tool or want_pipeline or want_mcp)
+        want_web = enabled_tools is None or any(
+            str(name) == "fetch_web_page" for name in enabled_tools
+        )
+        want_sandbox = allow_sandbox
+        use_tool_loop = tools_enabled and (
+            want_sql or want_kb_tool or want_pipeline or want_mcp or want_web or want_sandbox
+        )
+        has_rag = bool(sources)
+        if use_tool_loop and has_rag:
+            path = 'rag_agent'
+        elif use_tool_loop:
+            path = 'agent'
+        elif has_rag:
+            path = 'rag'
+        else:
+            path = 'plain'
 
         if use_tool_loop:
             answer, tool_traces = await run_tool_chat(
@@ -416,55 +576,136 @@ async def chat(
                 mcp_servers=mcp_refs,
                 allow_pipeline=allow_pipeline,
                 allow_mcp=allow_mcp,
+                allow_sandbox=allow_sandbox,
+                sandbox_config=sandbox_payload,
+                agent_tags=agent_tags,
                 user_id=user.id,
                 request_id=request_id,
                 is_admin=is_admin,
                 use_gateway=use_gateway,
+                trace=trace,
             )
         else:
-            answer = await gateway_chat_text(
-                db,
-                provider=cfg.provider,
-                model=cfg.name,
-                api_key=cfg.apiKey,
-                base_url=cfg.baseUrl,
-                message=text,
-                history=history,
-                system_context=system_context,
-                user_id=user.id,
-                source='web_chat',
-                request_id=request_id,
-                is_admin=is_admin,
-                use_gateway=use_gateway,
-            )
-        label = cfg.displayName or cfg.name
+            with trace.span('llm', '模型推理', {'source': 'web_chat'}):
+                answer = await gateway_chat_text(
+                    db,
+                    provider=cfg.provider,
+                    model=cfg.name,
+                    api_key=cfg.apiKey,
+                    base_url=cfg.baseUrl,
+                    message=text,
+                    history=history,
+                    system_context=system_context,
+                    user_id=user.id,
+                    source='web_chat',
+                    request_id=request_id,
+                    is_admin=is_admin,
+                    use_gateway=use_gateway,
+                )
+        total_ms = int((time.perf_counter() - t_wall) * 1000)
+        row = persist_chat_turn_log(
+            db,
+            trace=trace,
+            user_id=user.id,
+            username=user.username or '',
+            conversation_id=conversation_id,
+            request_id=request_id,
+            input_message=text,
+            output_answer=answer or '',
+            status='ok',
+            model=label,
+            provider=provider_label or '',
+            agent_id=req.agentId or '',
+            agent_name=req.agentName or '',
+            path=path,
+            sources=sources,
+            tool_traces=tool_traces,
+            total_duration_ms=total_ms,
+        )
+        chat_log_id = row.id if row else None
         return {
             'answer': answer,
             'sources': sources,
             'toolTraces': tool_traces,
             'model': label,
-            'provider': cfg.providerName or cfg.provider,
+            'provider': provider_label,
+            'chatLogId': chat_log_id,
+            'conversationId': conversation_id,
+            'requestId': request_id,
+            'flow': trace.to_list(),
+            'totalDurationMs': total_ms,
+            'path': path,
         }
     except GatewayError as e:
+        answer = f'调用大模型失败：{e.message}'
+        total_ms = int((time.perf_counter() - t_wall) * 1000)
+        row = persist_chat_turn_log(
+            db,
+            trace=trace,
+            user_id=user.id,
+            username=user.username or '',
+            conversation_id=conversation_id,
+            request_id=request_id,
+            input_message=text,
+            output_answer=answer,
+            status='error',
+            error=e.message,
+            model=label,
+            provider=provider_label or '',
+            agent_id=req.agentId or '',
+            agent_name=req.agentName or '',
+            path=path,
+            sources=sources,
+            tool_traces=tool_traces,
+            total_duration_ms=total_ms,
+        )
         return JSONResponse(
             {
                 'error': e.message,
-                'answer': f'调用大模型失败：{e.message}',
+                'answer': answer,
                 'sources': [],
                 'toolTraces': [],
                 'code': e.code,
+                'chatLogId': row.id if row else None,
+                'flow': trace.to_list(),
+                'totalDurationMs': total_ms,
             },
             status_code=e.status_code,
             headers=e.headers or None,
         )
     except Exception as e:
         msg = str(e) or '调用大模型失败'
+        answer = f'调用大模型失败：{msg}'
+        total_ms = int((time.perf_counter() - t_wall) * 1000)
+        row = persist_chat_turn_log(
+            db,
+            trace=trace,
+            user_id=user.id,
+            username=user.username or '',
+            conversation_id=conversation_id,
+            request_id=request_id,
+            input_message=text,
+            output_answer=answer,
+            status='error',
+            error=msg,
+            model=label,
+            provider=provider_label or '',
+            agent_id=req.agentId or '',
+            agent_name=req.agentName or '',
+            path=path,
+            sources=sources,
+            tool_traces=tool_traces,
+            total_duration_ms=total_ms,
+        )
         return JSONResponse(
             {
                 'error': msg,
-                'answer': f'调用大模型失败：{msg}',
+                'answer': answer,
                 'sources': [],
                 'toolTraces': [],
+                'chatLogId': row.id if row else None,
+                'flow': trace.to_list(),
+                'totalDurationMs': total_ms,
             },
             status_code=502,
         )

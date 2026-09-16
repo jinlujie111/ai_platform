@@ -176,10 +176,12 @@ def list_gateway_catalog(
     db: Session = Depends(get_db),
     _: User = Depends(require_usable_user),
 ):
-    """Usable platform models/routes for all logged-in users (no secrets).
+    """User-facing catalog for 模型配置 (no secrets).
 
-    Only includes logical models whose provider has an API key configured,
-    and routes that still have at least one such model.
+    Includes Gateway items that are currently 生效:
+    - active logical models that have passed connection test, whose provider is active and has an API key
+    - active routes that still have at least one such logical model
+    Untested or inactive models and routes are omitted.
     """
     import json
 
@@ -187,6 +189,7 @@ def list_gateway_catalog(
     from sqlalchemy.orm import joinedload
 
     from ..models import ModelDefinition, ModelRoute
+    from .admin_api import _model_has_valid_test
 
     defs = db.scalars(
         select(ModelDefinition)
@@ -201,6 +204,8 @@ def list_gateway_catalog(
         if not provider or not int(provider.is_active or 0):
             continue
         if not (provider.api_key_enc or "").strip():
+            continue
+        if not _model_has_valid_test(m):
             continue
         usable_ids.append(m.model_id)
         models_out.append(

@@ -94,12 +94,13 @@ class DataSource(Base):
     )
     name: Mapped[str] = mapped_column(String(200), unique=True, index=True)
     type: Mapped[str] = mapped_column(String(64), index=True)
-    host: Mapped[str] = mapped_column(String(255))
+    host: Mapped[str] = mapped_column(String(500))
     port: Mapped[str] = mapped_column(String(16), default="")
     database: Mapped[str] = mapped_column(String(200), default="")
     username: Mapped[str] = mapped_column(String(200), default="")
     password: Mapped[str] = mapped_column(Text, default="")
-    extra: Mapped[str] = mapped_column(String(500), default="")
+    extra: Mapped[str] = mapped_column(Text, default="")
+    tags: Mapped[str] = mapped_column(Text, default="[]")
     # 1 = 仅查询（禁止写入）；新建默认开启，存量迁移默认 0
     query_only: Mapped[int] = mapped_column(Integer, default=1)
     status: Mapped[str] = mapped_column(String(32), default="idle")
@@ -348,7 +349,10 @@ class ModelDefinition(Base):
     # CNY per 1K tokens
     price_prompt_per_1k: Mapped[float] = mapped_column(Float, default=0.0)
     price_completion_per_1k: Mapped[float] = mapped_column(Float, default=0.0)
-    is_active: Mapped[int] = mapped_column(Integer, default=1)
+    is_active: Mapped[int] = mapped_column(Integer, default=0)
+    last_test_ok: Mapped[int] = mapped_column(Integer, default=0)
+    last_test_fingerprint: Mapped[str] = mapped_column(String(200), default="")
+    last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
@@ -421,4 +425,33 @@ class UsageLedger(Base):
     error_code: Mapped[str] = mapped_column(String(64), default="")
     # web_chat | feishu | agent | api_key | test
     source: Mapped[str] = mapped_column(String(32), default="web_chat", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class ChatTurnLog(Base):
+    """One user chat turn: input/output + ordered flow stages with durations."""
+
+    __tablename__ = "chat_turn_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    conversation_id: Mapped[str] = mapped_column(String(120), default="", index=True)
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    username: Mapped[str] = mapped_column(String(64), default="", index=True)
+    input_message: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT(), "mysql"), default="")
+    output_answer: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT(), "mysql"), default="")
+    flow_json: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT(), "mysql"), default="[]")
+    total_duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(32), default="ok", index=True)
+    error: Mapped[str] = mapped_column(Text, default="")
+    model: Mapped[str] = mapped_column(String(200), default="")
+    provider: Mapped[str] = mapped_column(String(64), default="")
+    agent_id: Mapped[str] = mapped_column(String(120), default="")
+    agent_name: Mapped[str] = mapped_column(String(200), default="")
+    # plain | agent | rag | rag_agent
+    path: Mapped[str] = mapped_column(String(32), default="plain", index=True)
+    sources_json: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT(), "mysql"), default="[]")
+    tool_traces_json: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT(), "mysql"), default="[]")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
