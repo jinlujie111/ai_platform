@@ -40,6 +40,7 @@ WORKSPACE_KEYS = {
     "ai_platform_conversations",
     "ai_platform_current_conversation",
     "ai_platform_approval_audit",
+    "datasource_online_map",
 }
 
 

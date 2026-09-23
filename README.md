@@ -76,6 +76,32 @@ uvicorn backend.app.main:app --reload --port 8000
 6. 健康检查：`GET http://127.0.0.1:8000/api/feishu/status`  
 7. 把机器人拉进群，`@机器人` + 问题，即可收到回复。
 
+## 钉钉群聊机器人
+
+走钉钉**企业内部应用机器人**的 HTTP 消息接收。群里 `@机器人` 后，钉钉把消息 POST 到本服务，回答通过回调里的 `sessionWebhook` 发回群里。模型与飞书一样走服务端 Gateway，不读浏览器里的「模型配置」。
+
+1. 打开[钉钉开放平台](https://open-dev.dingtalk.com/) → 应用开发 → 企业内部开发，创建应用并添加**机器人**能力。  
+2. 消息接收模式选 **HTTP**，请求地址：
+
+```text
+https://你的公网域名/api/dingtalk/webhook
+```
+
+本地调试可用 ngrok / frp 把 `8000` 端口暴露出去。  
+3. 在应用凭证里复制 **AppSecret**，写入 `.env`：
+
+```env
+DINGTALK_APP_SECRET=你的AppSecret
+# 可选。不填则使用 Gateway 的 default 路由（也可复用已有的 FEISHU_LLM_*）
+DINGTALK_GATEWAY_MODEL=default
+```
+
+4. 发布应用，把机器人加进目标群。  
+5. 健康检查：`GET http://127.0.0.1:8000/api/dingtalk/status`（需登录）。  
+6. 在群里 `@机器人` + 问题。服务会先立刻返回，再在后台调模型并用 `sessionWebhook` 回复。
+
+签名用 AppSecret 校验请求头里的 `timestamp` 和 `sign`（1 小时内有效）。群消息默认只处理 `@` 到机器人的文本；单聊默认同步接收，可用 `DINGTALK_ALLOW_P2P=false` 关掉。
+
 ## 流水线定时任务
 
 平台启动后会自动拉起**进程内调度器**（可用环境变量 `ENABLE_SCHEDULER=false` 关闭）。

@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>AI平台</title>
-  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/styles.css?v=chat-trace-io-1">
 </head>
 <body>
   <div class="ambient-bg" aria-hidden="true"></div>
@@ -77,8 +77,9 @@
           <div class="input-wrapper">
             <div class="input-container">
               <textarea id="queryInput" placeholder="输入问题，Enter 发送，Shift+Enter 换行..." rows="2"></textarea>
-              <button class="send-btn" id="sendBtn" title="发送">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+              <button class="send-btn" id="sendBtn" type="button" title="发送" aria-label="发送">
+                <svg class="send-btn__icon send-btn__icon--send" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                <svg class="send-btn__icon send-btn__icon--stop" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" hidden><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
               </button>
             </div>
             <div class="input-meta">
@@ -235,7 +236,7 @@
 
         <!-- ========== 会话流转日志 ========== -->
         <div class="modal-panel" id="panel-chat-trace">
-          <div class="panel-desc">按轮记录用户账号、会话 ID、输入输出，以及实际流转节点与各段耗时；点击一条可查看时序定位图。</div>
+          <div class="panel-desc">按轮记录用户账号、会话 ID、输入输出，以及实际流转节点与各段耗时；点击一条日志将全屏查看详情。</div>
           <div class="perm-panel-card">
             <div class="perm-panel-head">
               <div>
@@ -257,9 +258,6 @@
             <div class="chat-trace-layout">
               <div id="chatTraceList" class="authz-perm-list chat-trace-list">
                 <div class="doc-empty-hint">加载中…</div>
-              </div>
-              <div id="chatTraceDetail" class="chat-trace-detail">
-                <div class="doc-empty-hint">选择左侧一条日志，查看流转时序与耗时。</div>
               </div>
             </div>
           </div>
@@ -293,6 +291,12 @@
           </div>
 
           <div class="ds-list" id="dsList"></div>
+
+          <div class="kb-section" style="margin-top:20px">
+            <div class="kb-section-title">数据源市场</div>
+            <div class="panel-desc" style="margin-bottom:10px">审批通过的数据源模板可安装；安装后需自行填写密码 / Token。</div>
+            <div class="skill-market-grid" id="datasourceMarketGrid"></div>
+          </div>
         </div>
 
         <!-- ========== 知识库面板 ========== -->
@@ -406,7 +410,7 @@
 
           <!-- Skill 市场内容 -->
           <div class="modal-panel" id="panel-skill">
-            <div class="panel-desc">用户可创建自己的 Skill 或从市场安装；管理员负责 Skill 市场的发布、修改、上线与下线。</div>
+            <div class="panel-desc">用户可创建自己的 Skill 或从市场安装。上线后仅本人可用；发布后需管理员审批，通过后进入 Skill 市场供他人安装。</div>
             <div class="kb-section">
               <div class="kb-section-title">我的 Skill</div>
               <div class="skill-search-bar">
@@ -433,114 +437,16 @@
                 </div>
               </div>
               <div class="skill-category-label">数据分析</div>
-              <div class="skill-market-grid">
+              <div class="skill-market-grid" id="skillMarketGrid">
                 <div class="skill-market-card">
                   <div class="skill-market-header">
-                    <span class="skill-market-icon">&#x2705;</span>
-                    <span class="skill-market-name">数据验证校验</span>
+                    <span class="skill-market-icon">&#x1F3E2;</span>
+                    <span class="skill-market-name">客户维度查询</span>
                   </div>
-                  <div class="skill-market-desc">强制先用 SQL 工具核验库内真实数据，禁止把知识库文档或推断写成「查询结果」</div>
-                  <div class="skill-market-tags"><span class="tag">校验</span><span class="tag">SQL</span><span class="tag">防幻觉</span></div>
+                  <div class="skill-market-desc">查询 dim_company：禁止全量；入参四选一——apicode / 公司名称 / 优先级 / 账号类型</div>
+                  <div class="skill-market-tags"><span class="tag">客户维度</span><span class="tag">dim_company</span><span class="tag">接口</span></div>
                   <div class="skill-market-meta">v1.0 · 作者：官方</div>
-                  <button class="btn-install-skill" data-skill="data-verify">安装</button>
-                </div>
-                <div class="skill-market-card">
-                  <div class="skill-market-header">
-                    <span class="skill-market-icon">&#x1F4CA;</span>
-                    <span class="skill-market-name">SQL 查询分析器</span>
-                  </div>
-                  <div class="skill-market-desc">自然语言转 SQL，自动生成查询、解释结果、导出报告</div>
-                  <div class="skill-market-tags"><span class="tag">SQL</span><span class="tag">数据分析</span></div>
-                  <div class="skill-market-meta">v1.2 · 作者：社区</div>
-                  <button class="btn-install-skill" data-skill="sql-analyzer">安装</button>
-                </div>
-                <div class="skill-market-card">
-                  <div class="skill-market-header">
-                    <span class="skill-market-icon">&#x1F4C8;</span>
-                    <span class="skill-market-name">报表生成器</span>
-                  </div>
-                  <div class="skill-market-desc">根据数据自动生成可视化报表，支持折线图、柱状图、饼图</div>
-                  <div class="skill-market-tags"><span class="tag">可视化</span><span class="tag">报表</span></div>
-                  <div class="skill-market-meta">v2.0 · 作者：官方</div>
-                  <button class="btn-install-skill" data-skill="report-gen">安装</button>
-                </div>
-                <div class="skill-market-card">
-                  <div class="skill-market-header">
-                    <span class="skill-market-icon">&#x1F3AF;</span>
-                    <span class="skill-market-name">指标计算器</span>
-                  </div>
-                  <div class="skill-market-desc">计算同比、环比、增长率、排名等业务指标</div>
-                  <div class="skill-market-tags"><span class="tag">指标</span><span class="tag">BI</span></div>
-                  <div class="skill-market-meta">v1.0 · 作者：社区</div>
-                  <button class="btn-install-skill" data-skill="metric-calc">安装</button>
-                </div>
-              </div>
-
-              <div class="skill-category-label" style="margin-top:16px">文档处理</div>
-              <div class="skill-market-grid">
-                <div class="skill-market-card">
-                  <div class="skill-market-header">
-                    <span class="skill-market-icon">&#x1F4DD;</span>
-                    <span class="skill-market-name">合同审核助手</span>
-                  </div>
-                  <div class="skill-market-desc">自动识别合同关键条款，标注风险点，生成审核意见</div>
-                  <div class="skill-market-tags"><span class="tag">法务</span><span class="tag">NLP</span></div>
-                  <div class="skill-market-meta">v1.5 · 作者：官方</div>
-                  <button class="btn-install-skill" data-skill="contract-review">安装</button>
-                </div>
-                <div class="skill-market-card">
-                  <div class="skill-market-header">
-                    <span class="skill-market-icon">&#x1F4D6;</span>
-                    <span class="skill-market-name">文档摘要生成</span>
-                  </div>
-                  <div class="skill-market-desc">对长文档生成摘要、提取关键信息、支持多语言</div>
-                  <div class="skill-market-tags"><span class="tag">NLP</span><span class="tag">摘要</span></div>
-                  <div class="skill-market-meta">v1.1 · 作者：社区</div>
-                  <button class="btn-install-skill" data-skill="doc-summary">安装</button>
-                </div>
-                <div class="skill-market-card">
-                  <div class="skill-market-header">
-                    <span class="skill-market-icon">&#x1F50D;</span>
-                    <span class="skill-market-name">智能问答</span>
-                  </div>
-                  <div class="skill-market-desc">基于知识库进行精确问答，支持多轮对话、溯源</div>
-                  <div class="skill-market-tags"><span class="tag">RAG</span><span class="tag">问答</span></div>
-                  <div class="skill-market-meta">v2.1 · 作者：官方</div>
-                  <button class="btn-install-skill" data-skill="smart-qa">安装</button>
-                </div>
-              </div>
-
-              <div class="skill-category-label" style="margin-top:16px">业务自动化</div>
-              <div class="skill-market-grid">
-                <div class="skill-market-card">
-                  <div class="skill-market-header">
-                    <span class="skill-market-icon">&#x1F4E7;</span>
-                    <span class="skill-market-name">邮件处理</span>
-                  </div>
-                  <div class="skill-market-desc">自动分类、提取、回复邮件，生成待办事项</div>
-                  <div class="skill-market-tags"><span class="tag">自动化</span><span class="tag">邮件</span></div>
-                  <div class="skill-market-meta">v1.3 · 作者：社区</div>
-                  <button class="btn-install-skill" data-skill="email-proc">安装</button>
-                </div>
-                <div class="skill-market-card">
-                  <div class="skill-market-header">
-                    <span class="skill-market-icon">&#x1F4AC;</span>
-                    <span class="skill-market-name">会议纪要生成</span>
-                  </div>
-                  <div class="skill-market-desc">接入会议转录，生成结构化会议纪要和待办</div>
-                  <div class="skill-market-tags"><span class="tag">办公</span><span class="tag">自动化</span></div>
-                  <div class="skill-market-meta">v1.0 · 作者：官方</div>
-                  <button class="btn-install-skill" data-skill="meeting-notes">安装</button>
-                </div>
-                <div class="skill-market-card">
-                  <div class="skill-market-header">
-                    <span class="skill-market-icon">&#x1F4B0;</span>
-                    <span class="skill-market-name">财务对账</span>
-                  </div>
-                  <div class="skill-market-desc">自动核对账目，生成差异报告，标注异常项</div>
-                  <div class="skill-market-tags"><span class="tag">财务</span><span class="tag">对账</span></div>
-                  <div class="skill-market-meta">v1.1 · 作者：社区</div>
-                  <button class="btn-install-skill" data-skill="finance-check">安装</button>
+                  <button class="btn-install-skill" data-skill="dim-company">安装</button>
                 </div>
               </div>
             </div>
@@ -548,7 +454,7 @@
 
         <!-- ========== Agent 管理面板 ========== -->
         <div class="modal-panel" id="panel-agent">
-          <div class="panel-desc">组合 Skill、知识库、数据源与工具策略。可为 Agent 添加数据标签，对话时优先匹配同标签接口。</div>
+          <div class="panel-desc">组合 Skill、知识库、数据源与工具策略。已启用 Agent（含历史单个 Agent）一律走 <strong>AgentGraph</strong>：编排 → Agent 执行 → 汇总；启用 ≥2 个时自动 Supervisor 拆任务 / DAG 并行 / 质检。可为 Agent 添加数据标签，对话时优先匹配同标签接口。</div>
 
           <div class="agent-panel-hero">
             <div>
@@ -574,6 +480,12 @@
               <strong>还没有 Agent</strong>
               <span>先配置模型，再创建第一个组合配置</span>
             </div>
+          </div>
+
+          <div class="kb-section" style="margin-top:20px">
+            <div class="kb-section-title">Agent 市场</div>
+            <div class="panel-desc" style="margin-bottom:10px">审批通过后出现在此，其他用户可安装到自己的 Agent 列表。</div>
+            <div class="skill-market-grid" id="agentMarketGrid"></div>
           </div>
 
           <div class="agent-hint-card">
@@ -700,11 +612,25 @@
           </div>
 
           <div class="kb-section">
+            <div class="kb-section-title">可用库</div>
+            <div class="tool-setting-card">
+              <div class="form-help">已启用的库会注入沙箱。模型只会看到这些已启用项，以及内置的 rows、aggregates、defaultdict、math 等名字。新增的库需要已经安装在后端 Python 环境里。</div>
+              <div id="sandboxLibraryList"></div>
+              <div id="sandboxLibraryAdd" class="sandbox-lib-add">
+                <input class="form-input" id="sandboxLibPackage" placeholder="包名，如 numpy" autocomplete="off">
+                <input class="form-input" id="sandboxLibAlias" placeholder="代码中的名字，如 np" autocomplete="off">
+                <button class="btn-secondary" id="addSandboxLibBtn" type="button">新增库</button>
+              </div>
+              <div class="form-help" id="sandboxLibraryAdminHint" hidden>只有管理员可以新增或移除库。</div>
+            </div>
+          </div>
+
+          <div class="kb-section">
             <div class="kb-section-title">运行时</div>
             <div class="tool-setting-card">
               <div class="form-group" style="margin-bottom:0">
                 <label class="form-label">类型</label>
-                <input class="form-input" type="text" value="本地受限 Python（Windows / Linux 均可；隔离进程，无 import / 文件 / 网络）" disabled>
+                <input class="form-input" type="text" value="本地受限 Python（只注入已启用的库）" disabled>
               </div>
               <div class="form-help" style="margin-top:8px">查询结果的完整 rows 注入沙箱；对话轨迹仍只展示样例。代码需把结论赋给 result。</div>
             </div>
@@ -840,6 +766,11 @@
               <span>任务审批</span>
               <em class="perm-tab-count" id="approvalPendingCount">0</em>
             </button>
+            <button class="perm-tab" data-perm-tab="market" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+              <span>市场审批</span>
+              <em class="perm-tab-count" id="marketPendingCount">0</em>
+            </button>
             <button class="perm-tab" data-perm-tab="users" type="button">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
               <span>用户管理</span>
@@ -878,6 +809,37 @@
               </div>
               <div class="approval-admin-hint" id="approvalAdminHint">当前为普通用户，仅可查看审批列表；批准 / 驳回需管理员账号。</div>
               <div class="approval-list" id="approvalList"></div>
+            </div>
+          </div>
+
+          <!-- ========== 市场审批 ========== -->
+          <div class="kb-tab-content" id="perm-tab-market">
+            <div class="perm-panel-card">
+              <div class="perm-panel-head">
+                <div>
+                  <h3>资源市场审批</h3>
+                  <p>Skill / MCP / Agent / 数据源发布后在此审批；通过后进入对应市场可供安装。</p>
+                </div>
+                <div class="perm-toolbar">
+                  <select class="ds-type-filter" id="marketApprovalTypeFilter">
+                    <option value="">全部类型</option>
+                    <option value="skill">Skill</option>
+                    <option value="mcp">MCP</option>
+                    <option value="agent">Agent</option>
+                    <option value="datasource">数据源</option>
+                  </select>
+                  <select class="ds-type-filter" id="marketApprovalStatusFilter">
+                    <option value="pending_approval">待审批</option>
+                    <option value="approved">已上市场</option>
+                    <option value="rejected">已驳回</option>
+                    <option value="market_offline">市场下线</option>
+                    <option value="">全部</option>
+                  </select>
+                  <button class="btn-secondary" id="refreshMarketApprovalBtn" type="button">刷新</button>
+                </div>
+              </div>
+              <div class="approval-admin-hint" id="marketApprovalAdminHint">当前为普通用户，仅可查看本人提交；批准 / 驳回需管理员账号。</div>
+              <div class="approval-list" id="marketApprovalList"></div>
             </div>
           </div>
 
@@ -1554,6 +1516,15 @@
           <textarea class="form-textarea" id="mcpDescription" rows="2" placeholder="说明该 MCP 提供的工具和使用场景"></textarea>
         </div>
         <div class="form-group">
+          <label class="form-label" for="mcpTagInput">数据标签 <span class="form-label-optional">(可选)</span></label>
+          <div class="data-tag-editor" id="mcpTagEditor">
+            <div class="data-tag-chips" id="mcpTagChips"></div>
+            <input class="form-input" id="mcpTagInput" placeholder="输入后回车添加，如：成本" autocomplete="off">
+          </div>
+          <div class="data-tag-suggest-host" id="mcpTagSuggest"></div>
+          <div class="form-help">供 Agent 数据标签选择与匹配。</div>
+        </div>
+        <div class="form-group">
           <div class="mcp-json-label">
             <label class="form-label">mcp.json</label>
             <button class="btn-text" id="formatMcpJsonBtn" type="button">格式化 JSON</button>
@@ -1606,9 +1577,12 @@
           <textarea class="form-textarea" id="skillDescription" rows="2" placeholder="简要说明该 Skill 的用途与适用场景"></textarea>
         </div>
         <div class="form-group">
-          <label class="form-label" for="skillPrompt">Skill Prompt / 执行说明</label>
-          <textarea class="form-textarea skill-prompt-editor" id="skillPrompt" rows="9" spellcheck="false" placeholder="写明角色、步骤、输入输出要求，例如：&#10;你是一名数据分析助手。&#10;1. 先确认用户目标&#10;2. 用工具查询数据&#10;3. 给出结论与建议"></textarea>
-          <div class="form-help">支持多行；描述越清晰，模型执行越稳定。</div>
+          <div class="form-label-row">
+            <label class="form-label" for="skillPrompt">Skill Prompt / 执行说明</label>
+            <button type="button" class="btn-ghost btn-skill-ai" id="optimizeSkillPromptBtn" title="根据当前草稿一键生成结构化执行说明">AI 优化</button>
+          </div>
+          <textarea class="form-textarea skill-prompt-editor" id="skillPrompt" rows="9" spellcheck="false" placeholder="可先简述问题与约束，例如：&#10;用户问三方成本时必须调「三方成本详情表」接口；未调接口禁止给结论；再点右上角「AI 优化」。&#10;&#10;或直接写完整规范：&#10;## 触发条件&#10;## 执行步骤&#10;## 输出要求"></textarea>
+          <div class="form-help">支持多行；可先写草稿，再点「AI 优化」生成结构化执行说明。</div>
         </div>
         <div class="form-group">
           <label class="form-label">状态</label>
@@ -1637,7 +1611,7 @@
       <div class="app-dialog__header add-model-header">
         <div>
           <span class="app-dialog__title" id="agentModalTitle">新建 Agent</span>
-          <span class="app-dialog__subtitle">分步绑定模型与能力，保存后可在对话页选用</span>
+          <span class="app-dialog__subtitle">分步绑定模型与能力，启用后自动参与对话</span>
         </div>
         <button class="modal-close" id="closeAddAgent" type="button">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -1665,10 +1639,10 @@
               <label class="form-label" for="agentTagInput">数据标签 <span class="form-label-optional">(可选)</span></label>
               <div class="data-tag-editor" id="agentTagEditor">
                 <div class="data-tag-chips" id="agentTagChips"></div>
-                <input class="form-input" id="agentTagInput" placeholder="输入后回车添加，如：成本" autocomplete="off">
+                <input class="form-input" id="agentTagInput" placeholder="从下方选择，或输入已有标签" autocomplete="off">
               </div>
               <div class="data-tag-suggest-host" id="agentTagSuggest"></div>
-              <div class="form-help">与数据接口共用标签；对话时优先使用标签重叠的接口。</div>
+              <div class="form-help">标签来自数据源、MCP、知识库；对话时优先匹配同标签资源。</div>
             </div>
             <div class="form-group agent-field-span2">
               <label class="form-label" for="agentModelSelect">基座模型</label>
@@ -1764,11 +1738,11 @@
           <div class="status-option-group agent-status-group">
             <label class="status-option active">
               <input type="radio" name="agentEnabled" value="true" checked>
-              <span><strong>生效</strong><small>可在对话中选用</small></span>
+              <span><strong>生效</strong><small>启用后自动参与对话</small></span>
             </label>
             <label class="status-option">
               <input type="radio" name="agentEnabled" value="false">
-              <span><strong>停用</strong><small>保留配置，不出现在选用列表</small></span>
+              <span><strong>停用</strong><small>保留配置，不参与对话</small></span>
             </label>
           </div>
         </section>
@@ -1827,6 +1801,16 @@
         <div id="dsApiFields" class="add-ds-layout">
           <section class="add-ds-basic">
             <div class="add-ds-section-label">连接信息</div>
+            <div class="form-group ds-doc-import">
+              <label class="form-label">接口文档识别 <span class="form-label-optional">AI 自动填表</span></label>
+              <div class="ds-doc-import__row">
+                <input type="file" id="dsDocFile" accept=".doc,.docx,.pdf,.txt,.md,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/pdf,text/plain" hidden>
+                <button type="button" class="btn btn-secondary" id="dsDocPickBtn">上传接口文档</button>
+                <span class="ds-doc-import__name" id="dsDocFileName">支持 .doc / .docx / .pdf / .txt</span>
+              </div>
+              <div class="form-help">上传供应商接口说明后，自动识别 URL、请求参数、响应字段；token 仍需手工填写。</div>
+              <div class="form-help ds-doc-import__status" id="dsDocImportStatus" hidden></div>
+            </div>
             <div class="form-group">
               <label class="form-label">接口目录</label>
               <select class="form-select" id="dsCatalog">
@@ -2336,6 +2320,23 @@
   <div class="app-toast-host" id="appToastHost" aria-live="polite"></div>
 
   <!-- ========== 聊天提示弹窗 ========== -->
+  <div class="modal-overlay chat-trace-detail-overlay" id="chatTraceDetailModal" aria-hidden="true">
+    <div class="chat-trace-detail-dialog" role="dialog" aria-modal="true" aria-labelledby="chatTraceDetailTitle">
+      <div class="chat-trace-detail-dialog__header">
+        <div>
+          <span class="app-dialog__title" id="chatTraceDetailTitle">会话流转详情</span>
+          <span class="app-dialog__subtitle" id="chatTraceDetailSubtitle">查看发起内容、返回内容与实际流转时序</span>
+        </div>
+        <button class="modal-close" id="closeChatTraceDetail" type="button" aria-label="关闭">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="chat-trace-detail-dialog__body chat-trace-detail" id="chatTraceDetail">
+        <div class="doc-empty-hint">加载中…</div>
+      </div>
+    </div>
+  </div>
+
   <div class="modal-overlay chat-notice-overlay" id="chatNoticeModal">
     <div class="app-dialog chat-notice-dialog" role="dialog" aria-modal="true" aria-labelledby="chatNoticeTitle">
       <div class="app-dialog__header add-model-header">

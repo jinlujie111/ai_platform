@@ -175,6 +175,12 @@ def _migrate_owner_and_security_columns() -> None:
             "must_change_password",
             "ALTER TABLE users ADD COLUMN must_change_password INTEGER DEFAULT 0",
         )
+        _add_column_if_missing(
+            conn,
+            "knowledge_bases",
+            "tags",
+            "ALTER TABLE knowledge_bases ADD COLUMN tags TEXT",
+        )
 
 
 def _backfill_owner_ids() -> None:

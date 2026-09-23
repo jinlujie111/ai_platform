@@ -10,6 +10,11 @@ from datetime import date, datetime
 from decimal import Decimal
 from io import StringIO
 
+try:
+    import pandas as _pandas
+except ImportError:  # pragma: no cover - dependency is declared in requirements
+    _pandas = None
+
 
 SAFE_BUILTINS = {
     "abs": abs,
@@ -42,12 +47,70 @@ SAFE_BUILTINS = {
 }
 
 
+_ALLOWED_ROOTS: set[str] = set()
+
+
+def _limited_import(name, globals=None, locals=None, fromlist=(), level=0):
+    """Import only libraries enabled in sandbox settings."""
+    if level:
+        raise ImportError("不允许相对导入")
+    root = (name or "").split(".", 1)[0]
+    if root not in _ALLOWED_ROOTS:
+        raise ImportError(f"{name} 不在已启用的沙箱库中")
+    try:
+        return __import__(name, globals, locals, fromlist, level)
+    except ImportError as exc:
+        raise ImportError(f"沙箱未能加载 {name}：{exc}") from exc
+
+
+def _bind_libraries(specs: list) -> dict[str, object]:
+    global _ALLOWED_ROOTS
+    allowed: set[str] = set()
+    bound: dict[str, object] = {}
+    for item in specs or []:
+        if not isinstance(item, dict) or not item.get("enabled", True):
+            continue
+        package = str(item.get("package") or "").strip()
+        alias = str(item.get("alias") or package).strip()
+        if not package:
+            continue
+        allowed.add(package.split(".", 1)[0])
+        try:
+            module = __import__(package)
+        except Exception:
+            module = None
+        if alias:
+            bound[alias] = module
+        bound[package.split(".", 1)[0]] = module
+    _ALLOWED_ROOTS = allowed
+    return bound
+
+
+SAFE_BUILTINS["__import__"] = _limited_import
+
+
 def _json_default(value):
     if isinstance(value, (datetime, date, Decimal)):
         return str(value)
     if isinstance(value, (set, tuple)):
         return list(value)
+    item = getattr(value, "item", None)
+    if callable(item):
+        try:
+            return item()
+        except Exception:
+            pass
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def _normalize_result(result):
+    if _pandas is None or result is None:
+        return result
+    if isinstance(result, _pandas.DataFrame):
+        return result.to_dict(orient="records")
+    if isinstance(result, _pandas.Series):
+        return result.to_dict()
+    return result
 
 
 def main() -> int:
@@ -65,7 +128,11 @@ def main() -> int:
     rows = payload.get("rows") if isinstance(payload.get("rows"), list) else []
     columns = payload.get("columns") if isinstance(payload.get("columns"), list) else []
     params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+    aggregates = (
+        payload.get("aggregates") if isinstance(payload.get("aggregates"), dict) else {}
+    )
     meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+    library_bindings = _bind_libraries(payload.get("libraries") or [])
 
     stdout = StringIO()
     orig_stdout = sys.stdout
@@ -77,6 +144,7 @@ def main() -> int:
         "rows": rows,
         "columns": columns,
         "params": params,
+        "aggregates": aggregates,
         "meta": meta,
         "result": None,
         "json": json,
@@ -87,10 +155,11 @@ def main() -> int:
         "date": date,
         "Counter": Counter,
         "defaultdict": defaultdict,
+        **library_bindings,
     }
     try:
         exec(code, env, env)  # noqa: S102 — isolated child with restricted builtins
-        result = env.get("result")
+        result = _normalize_result(env.get("result"))
         printed = stdout.getvalue()
         if result is None and printed.strip():
             try:

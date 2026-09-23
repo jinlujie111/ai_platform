@@ -4,6 +4,7 @@ from backend.app.models import DataSource
 from backend.app.services.api_datasource import (
     ALL_QUERY_CAP,
     DEFAULT_CATALOG_ID,
+    extract_rows,
     invoke_api,
     list_catalogs,
     list_virtual_tables,
@@ -101,6 +102,8 @@ def test_invoke_api_injects_token_and_parses_rows(monkeypatch):
     assert result["ok"] is True
     assert result["row_count"] == 2
     assert result["rows"][0]["cost"] == 12.5
+    assert result["aggregates"]["cost_sum"] == 15.5
+    assert result["aggregates"]["cost_by_statis_month"]["202202"] == 15.5
 
 
 def test_invoke_rejects_missing_month():
@@ -149,6 +152,25 @@ def test_api_connection_requires_params_and_expected_fields(monkeypatch):
     assert empty["ok"] is False
     assert "未返回业务数据" in empty["message"]
     assert empty.get("payload_preview")
+
+    _fake_http(
+        monkeypatch,
+        {
+            "code": "000000",
+            "data": {
+                "codeRecords": None,
+                "currentPage": 1,
+                "pageSize": 5,
+                "records": [],
+                "total": 0,
+            },
+            "message": "成功",
+        },
+    )
+    empty_page = ds_service.test_connection(ds, params={"statisMonth": "202608,202607"})
+    assert empty_page["ok"] is False
+    assert "未返回业务数据" in empty_page["message"]
+    assert "响应字段" not in empty_page["message"]
 
     _fake_http(monkeypatch, {"code": "000000", "data": {"statisMonth": "202202", "cost": 8.8}})
     as_object = ds_service.test_connection(ds, params={"statisMonth": "202202"})
@@ -480,6 +502,52 @@ def test_page_mode_stops_at_cap(monkeypatch):
     assert result["row_count"] == 25
     assert result["pages_fetched"] == 3
     assert result["truncated"] is True
+
+
+def test_multi_month_passed_through_without_split(monkeypatch):
+    """Multi-month statisMonth must stay one upstream call (honor all/page config)."""
+    calls = []
+
+    class FakeResp:
+        def __init__(self, payload):
+            self.status_code = 200
+            self.text = ""
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def request(self, method, url, headers=None, json=None):
+            month = str((json or {}).get("statisMonth") or "")
+            calls.append(month)
+            rows = [
+                {"statisMonth": "202601", "cost": 10.0},
+                {"statisMonth": "202602", "cost": 20.0},
+            ]
+            return FakeResp({"code": "000000", "data": rows, "total": 2})
+
+    monkeypatch.setattr("backend.app.services.api_datasource.httpx.Client", FakeClient)
+    result = invoke_api(
+        _api_ds(),
+        {"statisMonth": "202601,202602", "queryType": "page", "pageSize": 10},
+        max_rows=100,
+    )
+    assert calls == ["202601,202602"]
+    assert result["params"].get("monthSplit") is not True
+    assert result["aggregates"]["cost_by_statis_month"]["202601"] == 10.0
+    assert result["aggregates"]["cost_by_statis_month"]["202602"] == 20.0
+    assert result["aggregates"]["cost_sum"] == 30.0
+    assert result["row_count"] == 2
 
 
 def test_http_catalogs_and_create_api_datasource(client):

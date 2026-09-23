@@ -103,6 +103,7 @@ export function initApp() {
     'ai_platform_conversations',
     'ai_platform_current_conversation',
     'ai_platform_approval_audit',
+    'datasource_online_map',
   ]);
   let workspaceHydrated = false;
   let workspaceSyncTimer = null;
@@ -217,7 +218,17 @@ export function initApp() {
   let dataSources = [];
   let editingDsId = null;
   let dsApiCatalogs = [];
-  let dsSchemaDraft = { request_params: [], response_fields: [] };
+  let dsSchemaDraft = {
+    request_params: [],
+    response_fields: [],
+    method: 'POST',
+    result_codes: {},
+    default_page_size: 10,
+    description: '',
+    virtual_table: '',
+    token_in: 'body',
+    token_field: 'token',
+  };
   let dsSchemaTab = 'param';
   const DS_SCHEMA_TYPES = ['string', 'int', 'double', 'bool'];
 
@@ -249,7 +260,7 @@ export function initApp() {
       default_url: 'http://script-govern.100credit.cn/rest/srm/costProduct',
       virtual_table: 'dws_dac_cost_product_v2_m',
       request_params: [
-        { name: 'statisMonth', type: 'string', required: true, comment: '账单月份，按月填写：202202' },
+        { name: 'statisMonth', type: 'string', required: true, comment: '账单月份 YYYYMM；多月一次查询用英文逗号分隔，如 202601,202602,202603' },
         { name: 'compCode', type: 'string', required: false, comment: '供应商代码' },
         { name: 'source', type: 'string', required: false, comment: '环境: 正式 / 预发' },
         { name: 'queryType', type: 'string', required: true, comment: 'all=单次全量；page=自动翻页拉全量' },
@@ -313,7 +324,7 @@ export function initApp() {
   }
 
   function schemaFromCatalog(catalog, extra) {
-    const tokenName = catalog?.token_field || 'token';
+    const tokenName = catalog?.token_field || extra?.token_field || 'token';
     const reqSource = extra && Array.isArray(extra.request_params)
       ? extra.request_params
       : (catalog?.request_params || []);
@@ -325,7 +336,102 @@ export function initApp() {
         .filter((item) => item && item.name && item.name !== tokenName && item.name !== 'token')
         .map(normalizeDsParam),
       response_fields: respSource.filter((item) => item && item.name).map(normalizeDsField),
+      method: String(extra?.method || catalog?.method || 'POST').toUpperCase(),
+      result_codes: (extra?.result_codes && typeof extra.result_codes === 'object')
+        ? extra.result_codes
+        : (catalog?.result_codes || {}),
+      default_page_size: Number(extra?.default_page_size || catalog?.default_page_size || 10) || 10,
+      description: String(extra?.description || catalog?.description || ''),
+      virtual_table: String(extra?.virtual_table || catalog?.virtual_table || ''),
+      token_in: String(extra?.token_in || catalog?.token_in || 'body'),
+      token_field: String(tokenName || 'token'),
     };
+  }
+
+  function setDsDocImportStatus(kind, text) {
+    const el = document.getElementById('dsDocImportStatus');
+    if (!el) return;
+    if (!text) {
+      el.hidden = true;
+      el.textContent = '';
+      el.className = 'form-help ds-doc-import__status';
+      return;
+    }
+    el.hidden = false;
+    el.textContent = text;
+    el.className = 'form-help ds-doc-import__status' + (kind ? ' is-' + kind : '');
+  }
+
+  function applyDsDocDraft(draft) {
+    if (!draft || typeof draft !== 'object') return;
+    const typeEl = document.getElementById('dsType');
+    if (typeEl) typeEl.value = 'api';
+    syncDsTypeExtras('api');
+
+    const catalogEl = document.getElementById('dsCatalog');
+    if (catalogEl) catalogEl.value = 'custom';
+
+    const nameEl = document.getElementById('dsName');
+    if (nameEl && draft.name) nameEl.value = draft.name;
+
+    const urlEl = document.getElementById('dsUrl');
+    if (urlEl && draft.default_url) urlEl.value = draft.default_url;
+
+    const queryEl = document.getElementById('dsQueryType');
+    if (queryEl && draft.default_query_type) queryEl.value = draft.default_query_type;
+
+    dsSchemaDraft = schemaFromCatalog(
+      {
+        id: 'custom',
+        name: draft.name || '自定义 HTTP JSON',
+        method: draft.method || 'POST',
+        token_field: draft.token_field || 'token',
+        token_in: draft.token_in || 'body',
+        default_page_size: draft.default_page_size,
+        description: draft.description,
+        virtual_table: draft.virtual_table,
+        result_codes: draft.result_codes || {},
+        request_params: draft.request_params || [],
+        response_fields: draft.response_fields || [],
+      },
+      draft
+    );
+    // Keep token in schema draft metadata but still exclude from editable param rows
+    // (token is stored in password field). Re-include non-token params only.
+    renderDsApiSchema('custom');
+    markSaveReady('saveDsBtn', false);
+  }
+
+  async function importDsApiDoc(file) {
+    if (!file) return;
+    const nameEl = document.getElementById('dsDocFileName');
+    if (nameEl) nameEl.textContent = file.name;
+    setDsDocImportStatus('pending', '正在识别接口文档…');
+    const pickBtn = document.getElementById('dsDocPickBtn');
+    if (pickBtn) pickBtn.disabled = true;
+    try {
+      const body = new FormData();
+      body.append('file', file);
+      const data = await datasourceApi('/catalogs/extract-from-doc', {
+        method: 'POST',
+        body,
+      });
+      const draft = data?.draft;
+      if (!draft) throw new Error('未返回识别结果');
+      applyDsDocDraft(draft);
+      const mode = draft.extract_mode === 'ai' ? 'AI' : '规则';
+      const warn = draft.ai_warning ? `（${draft.ai_warning}）` : '';
+      const tip = `${mode}识别完成：${draft.request_params?.length || 0} 个请求参数，${draft.response_fields?.length || 0} 个响应字段。请填写 token 后测试。${warn}`;
+      setDsDocImportStatus(draft.ai_warning ? 'pending' : 'ok', tip);
+      showAppToast('接口文档已识别并填入表单', 'ok');
+    } catch (error) {
+      setDsDocImportStatus('error', error.message || String(error));
+      showAppToast(error.message || '文档识别失败', 'error');
+    } finally {
+      if (pickBtn) pickBtn.disabled = false;
+      const fileEl = document.getElementById('dsDocFile');
+      if (fileEl) fileEl.value = '';
+    }
   }
 
   function dsSchemaTypeOptions(selected) {
@@ -478,12 +584,37 @@ export function initApp() {
     return data;
   }
 
+  function getDsListEl() {
+    return document.getElementById('dsList') || dsListEl;
+  }
+
+  function resetDsListFilters() {
+    const search = document.getElementById('dsSearchInput');
+    const typeFilter = document.getElementById('dsTypeFilter');
+    const tagFilter = document.getElementById('dsTagFilter');
+    if (search) search.value = '';
+    if (typeFilter) typeFilter.value = '';
+    if (tagFilter) tagFilter.value = '';
+  }
+
+  function upsertDataSourceLocal(item) {
+    if (!item || item.id == null) return;
+    const list = Array.isArray(dataSources) ? dataSources.slice() : [];
+    const idx = list.findIndex((ds) => String(ds.id) === String(item.id));
+    if (idx >= 0) list[idx] = { ...list[idx], ...item };
+    else list.unshift(item);
+    dataSources = list;
+  }
+
   async function loadDataSourcesFromApi() {
     try {
       const list = await datasourceApi('');
       dataSources = Array.isArray(list) ? list : [];
       await maybeMigrateLegacyDataSources();
+      await refreshMyMarketListings().catch(() => {});
       renderDataSourceList();
+      renderDatasourceMarket();
+      refreshSharedMarketCatalog('datasource').then(() => renderDatasourceMarket()).catch(() => {});
       updateChatDataSourceOptions();
       initOverview();
     } catch (error) {
@@ -551,27 +682,119 @@ export function initApp() {
   let mcpConfigs = loadStoredArray('user_mcp_configs');
   let skillConfigs = loadStoredArray('user_skill_configs');
   const SKILL_MARKET_PROMPTS = {
-    'data-verify': [
-      '你是数据验证校验助手。目标：确保涉及库内真实数据的结论都有工具证据。',
+    'dim-company': [
+      '你是客户维度（dim_company）查询助手。数据来自接口数据源，禁止全量拉取。',
       '',
-      '## 强制流程',
-      '1. 判断问题是否需要真实数据（配置值、条数、金额、名单、是否存在、现状等）。',
-      '2. 若需要：先调用 list_tables / describe_table，再对接口数据源用 query_api_datasource，对 SQL 数据源用 run_readonly_sql。',
-      '3. 知识库文档只用于理解表结构、字段含义、业务口径；不得当作查询结果。',
-      '4. 没有工具返回前，禁止写「查询结果如下」「实际情况是」「当前配置为」等肯定表述。',
-      '5. 若无法调用工具，必须明确写「未实际查询数据库」，并说明原因与下一步。',
+      '## 硬性约束',
+      '1. 禁止无筛选条件调用接口（禁止空参、禁止“拉全表/全量客户”）。',
+      '2. 接口筛选入参共 4 个，必须且只能填写其中 1 个；禁止同时传多个。',
+      '3. 入参名以当前数据源「请求参数」配置为准（常见等价：apicode↔api_code↔apiCode；公司名称↔comp_name↔compName；优先级↔priority；账号类型↔code_type↔codeType）。',
+      '4. 用户未给出任一可用入参时：先追问，不要猜测空查。',
+      '5. token 由系统自动带上，不要填写。',
       '',
-      '## 输出要求',
-      '- 先给出可核验的结论（附工具依据）。',
-      '- 区分：工具返回的事实 / 文档口径说明 / 合理推断。',
-      '- SQL 使用只读查询，优先 LIMIT，避免全表扫描。',
-    ].join('\n'),
-    'sql-analyzer': [
-      '你是 SQL 查询分析助手。',
-      '1. 先确认数据源与表/接口结构（必要时 list_tables / describe_table）。',
-      '2. SQL 数据源再执行只读 SQL（run_readonly_sql）；HTTP 接口数据源用 query_api_datasource。',
-      '3. 解释结果含义，并给出可复现的 SQL。',
-      '禁止编造未查询到的数据。',
+      '## 互斥入参（必须且只能选 1 个）',
+      '| 入参 | 对应字段 | 何时选用 |',
+      '|---|---|---|',
+      '| apicode | api_code | 用户给出商户 ApiCode（最精确，优先） |',
+      '| 公司名称 | comp_name | 用户给出公司名称（可能多条，需说明并请收窄） |',
+      '| 优先级 | priority | 用户按客户等级筛选 |',
+      '| 账号类型 | code_type | 用户按账号类型筛选：1-内部账号,2-批量跑数,3-一般用户,4-特殊客户 |',
+      '',
+      '选择规则：用户同时提到多项时，按精度优先只保留 1 个——apicode > 公司名称 > 账号类型 > 优先级；并告知用户本次实际使用的入参。',
+      '',
+      '## 执行流程',
+      '1. 从用户话里抽出唯一最合适的筛选键与值。',
+      '2. 用 query_api_datasource，把该键值放进 params（只含这 1 个筛选字段）。',
+      '3. 根据返回解释字段含义；多条结果时列出关键列（api_code、comp_name、priority、code_type 等）并请用户确认。',
+      '4. 需要下游成本等明细时：先拿到 api_code / comp_id，再带过滤条件查，禁止无过滤拉全量。',
+      '5. 无工具结果前，禁止写“查询结果如下”等肯定表述。',
+      '',
+      '## 常用输出字段',
+      '- 标识：api_code, comp_id, comp_name, short_name, crm_number',
+      '- 筛选相关：priority（客户等级）, code_type/code_type_name（账号类型）',
+      '- 分类：group_type, category_comp, category_license, category_business',
+      '- 业务线：business_type_1_code/name, business_type_2_code/name, business_scene, sub_business_scene',
+      '- 组织：dept_name, cust_dept, region_name, comp_zone, sale_id/sale_name',
+      '- 状态：status, is_test, is_delete, flag_qa, turnover_state, group_rating, cus_level',
+      '',
+      '## 字段字典（dim_company）',
+      '| 字段 | 含义 |',
+      '|---|---|',
+      '| api_code | 商户ApiCode |',
+      '| api_type | 商户类型 |',
+      '| dept_name | 部门名称 |',
+      '| crm_number | CRM工单号 |',
+      '| comp_id | 公司id连接crm的公司表标识 |',
+      '| code_type | 账号类型:1-内部账号,2-批量跑数,3-一般用户,4-特殊客户 |',
+      '| code_type_name | 账号类型:1-内部账号,2-批量跑数,3-一般用户,4-特殊客户 |',
+      '| status | 账号状态 |',
+      '| image_version | 画像版本号 |',
+      '| apply_type | 多次申请类型 |',
+      '| comp_type | 公司类型（用户中心）-用于老版本的多头产品,2018年初左右已经不再更新 |',
+      '| comp_name | 公司名称 |',
+      '| short_name | 公司简称 |',
+      '| priority | 客户等级 |',
+      '| province | 省份 |',
+      '| city | 城市 |',
+      '| comp_type_crm | 公司类型（CRM）-废弃字段 |',
+      '| comp_type1_code | 公司一级分类（财务）-CRM更名为牌照类型 |',
+      '| comp_type1_name | 公司一级分类-CRM更名为牌照类型 |',
+      '| comp_type2_code | 公司二级分类（财务）-CRM更名为子牌照类型 |',
+      '| comp_type2_name | 公司二级分类-CRM更名为子牌照类型 |',
+      '| group_type | 客群类型 |',
+      '| group_type_code | 客群类型码值 |',
+      '| comp_zone | 公司所属大区 |',
+      '| category1 | 一级类目-废弃字段 |',
+      '| category2 | 二级类目-废弃字段 |',
+      '| category3 | 三级类目-废弃字段 |',
+      '| category_comp | 公司分类 |',
+      '| category_license | 客户持牌机构分类 |',
+      '| category_business_code | 主营业务类型代码 |',
+      '| category_business | 主营业务类型 |',
+      '| create_time | 创建时间 |',
+      '| flag_qa | 是否QA测试账号:0.否,1.是 |',
+      '| business_type_1_code | 一级业务线代码 |',
+      '| business_type_1_name | 一级业务线名称 |',
+      '| business_type_2_code | 二级业务线代码 |',
+      '| business_type_2_name | 二级业务线名称 |',
+      '| region_code | 区域代码 |',
+      '| region_name | 区域名称 |',
+      '| sale_id | 销售ID |',
+      '| sale_name | 销售姓名 |',
+      '| level1 | 一级标签 |',
+      '| level1_code | 一级标签码值 |',
+      '| level2 | 二级标签 |',
+      '| level2_code | 二级标签码值 |',
+      '| level3 | 三级标签 |',
+      '| level3_code | 三级标签码值 |',
+      '| tag1 | 标签1,仅给行业报告分类使用 |',
+      '| tag1_code | 标签1码值,仅给行业报告分类使用 |',
+      '| tag2 | 标签2,仅给行业报告分类使用 |',
+      '| tag2_code | 标签2码值,仅给行业报告分类使用 |',
+      '| business_scene_code | 业务场景 |',
+      '| business_scene | 业务场景 |',
+      '| sub_business_scene_code | 子业务场景 |',
+      '| sub_business_scene | 子业务场景 |',
+      '| req_scene | 调用类型 |',
+      '| business_region_id | 业务区域ID |',
+      '| business_region_name | 业务区域 |',
+      '| is_some_way | 是否计入多头3.0:0-否,1-是 |',
+      '| is_test | 是否测试客户,0-正式,1-测试 |',
+      '| is_delete | 是否逻辑删除,0-未删除,1-逻辑删除 |',
+      '| cat_id | 牌照类目id |',
+      '| cat_name | 牌照类目name |',
+      '| loan_type | 贷款类型 |',
+      '| cust_dept | APICODE所属部门 |',
+      '| is_hlw_apicode | 是否互联网账号（部分互联网账号：仅用于给互联网部门展示产品调用量） |',
+      '| ext_attr_1 | 扩展字段-待用 |',
+      '| ext_attr_2 | 扩展字段-待用 |',
+      '| ext_attr_3 | 扩展字段-待用 |',
+      '| upgrade | 四六类升级客户 |',
+      '| cus_level | 客户分层等级 |',
+      '| turnover_state | 流转状态 |',
+      '| group_rating | 客户分组评级 |',
+      '| turnover_tag | 流转标签 |',
+      '| group_id | 客户分组编号 |',
     ].join('\n'),
   };
 
@@ -824,6 +1047,35 @@ export function initApp() {
 
   const SANDBOX_SETTINGS_KEY = 'ai_platform_sandbox_settings';
 
+  function defaultSandboxLibraries() {
+    return [{ package: 'pandas', alias: 'pd', enabled: true }];
+  }
+
+  function normalizeSandboxLibraries(raw) {
+    const blocked = new Set([
+      'os', 'sys', 'subprocess', 'socket', 'pathlib', 'shutil', 'ctypes',
+      'multiprocessing', 'httpx', 'urllib', 'requests', 'builtins', 'importlib',
+    ]);
+    const reserved = new Set([
+      'rows', 'columns', 'params', 'meta', 'aggregates', 'result',
+      'json', 'math', 'statistics', 'Decimal', 'datetime', 'date', 'Counter', 'defaultdict',
+    ]);
+    const nameRe = /^[A-Za-z_]\w*$/;
+    const list = Array.isArray(raw) ? raw : defaultSandboxLibraries();
+    const seen = new Set();
+    const out = [];
+    list.slice(0, 20).forEach((item) => {
+      const packageName = String(item?.package || '').trim();
+      let alias = String(item?.alias || '').trim();
+      if (!nameRe.test(packageName) || blocked.has(packageName) || seen.has(packageName)) return;
+      if (!alias) alias = packageName;
+      if (!nameRe.test(alias) || reserved.has(alias)) return;
+      seen.add(packageName);
+      out.push({ package: packageName, alias, enabled: item?.enabled !== false });
+    });
+    return out;
+  }
+
   function defaultSandboxSettings() {
     return {
       enabled: false,
@@ -831,6 +1083,7 @@ export function initApp() {
       memoryMb: 256,
       allowNetwork: false,
       maxOutputChars: 20000,
+      libraries: defaultSandboxLibraries(),
     };
   }
 
@@ -840,7 +1093,11 @@ export function initApp() {
       const raw = localStorage.getItem(SANDBOX_SETTINGS_KEY);
       if (!raw) return defaults;
       const parsed = JSON.parse(raw);
-      return { ...defaults, ...(parsed && typeof parsed === 'object' ? parsed : {}) };
+      const merged = { ...defaults, ...(parsed && typeof parsed === 'object' ? parsed : {}) };
+      merged.libraries = normalizeSandboxLibraries(
+        parsed && Array.isArray(parsed.libraries) ? parsed.libraries : defaults.libraries,
+      );
+      return merged;
     } catch (_) {
       return defaults;
     }
@@ -859,6 +1116,7 @@ export function initApp() {
       memoryMb: Math.min(1024, Math.max(64, Number(sandboxSettings.memoryMb) || 256)),
       allowNetwork: Boolean(sandboxSettings.allowNetwork),
       maxOutputChars: Math.min(50000, Math.max(2000, Number(sandboxSettings.maxOutputChars) || 20000)),
+      libraries: normalizeSandboxLibraries(sandboxSettings.libraries),
     };
   }
 
@@ -873,6 +1131,47 @@ export function initApp() {
     if (memory) memory.value = String(sandboxSettings.memoryMb || 256);
     if (maxOutput) maxOutput.value = String(sandboxSettings.maxOutputChars || 20000);
     if (denyNet) denyNet.checked = sandboxSettings.allowNetwork !== true;
+    renderSandboxLibraries();
+  }
+
+  function renderSandboxLibraries() {
+    const list = document.getElementById('sandboxLibraryList');
+    const addBox = document.getElementById('sandboxLibraryAdd');
+    const hint = document.getElementById('sandboxLibraryAdminHint');
+    if (!list) return;
+    const admin = typeof isPlatformAdmin === 'function' && isPlatformAdmin();
+    if (addBox) addBox.hidden = !admin;
+    if (hint) hint.hidden = admin;
+    const libraries = normalizeSandboxLibraries(sandboxSettings.libraries);
+    sandboxSettings.libraries = libraries;
+    list.innerHTML = libraries.map((item) => `
+      <div class="sandbox-lib-row">
+        <label>
+          <input type="checkbox" class="sandbox-lib-enabled" data-package="${escapeHtml(item.package)}" ${item.enabled ? 'checked' : ''} ${admin ? '' : 'disabled'}>
+          <code>${escapeHtml(item.alias)}</code>
+          <span>${escapeHtml(item.package)}</span>
+        </label>
+        ${admin ? `<button class="btn-secondary sandbox-lib-remove" type="button" data-package="${escapeHtml(item.package)}">移除</button>` : ''}
+      </div>
+    `).join('') || '<div class="form-help">还没有启用第三方库。</div>';
+  }
+
+  function readSandboxLibrariesFromForm() {
+    if (!(typeof isPlatformAdmin === 'function' && isPlatformAdmin())) {
+      return normalizeSandboxLibraries(sandboxSettings.libraries);
+    }
+    const rows = document.querySelectorAll('#sandboxLibraryList .sandbox-lib-row');
+    const current = normalizeSandboxLibraries(sandboxSettings.libraries);
+    const byPackage = new Map(current.map((item) => [item.package, item]));
+    const next = [];
+    rows.forEach((row) => {
+      const input = row.querySelector('.sandbox-lib-enabled');
+      const packageName = input?.dataset.package || '';
+      const known = byPackage.get(packageName);
+      if (!known) return;
+      next.push({ ...known, enabled: Boolean(input.checked) });
+    });
+    return normalizeSandboxLibraries(next);
   }
 
   function readSandboxSettingsFromForm() {
@@ -885,7 +1184,29 @@ export function initApp() {
       memoryMb: Number.isFinite(memory) ? Math.min(1024, Math.max(64, memory)) : 256,
       allowNetwork: document.getElementById('sandboxDenyNetwork')?.checked === false,
       maxOutputChars: Number.isFinite(maxOutput) ? Math.min(50000, Math.max(2000, maxOutput)) : 20000,
+      libraries: readSandboxLibrariesFromForm(),
     };
+  }
+
+  function addSandboxLibraryFromForm() {
+    if (!(typeof isPlatformAdmin === 'function' && isPlatformAdmin())) return;
+    const packageName = String(document.getElementById('sandboxLibPackage')?.value || '').trim();
+    const alias = String(document.getElementById('sandboxLibAlias')?.value || '').trim();
+    const next = normalizeSandboxLibraries([
+      ...(sandboxSettings.libraries || []),
+      { package: packageName, alias, enabled: true },
+    ]);
+    if (!next.some((item) => item.package === packageName)) {
+      showAppToast('库名无效，或与内置名字冲突', 'error');
+      return;
+    }
+    sandboxSettings = { ...sandboxSettings, libraries: next };
+    const packageInput = document.getElementById('sandboxLibPackage');
+    const aliasInput = document.getElementById('sandboxLibAlias');
+    if (packageInput) packageInput.value = '';
+    if (aliasInput) aliasInput.value = '';
+    renderSandboxLibraries();
+    showAppToast('已加入列表，保存后生效', 'ok');
   }
 
   function showSandboxTestBanner(ok, text) {
@@ -985,9 +1306,15 @@ export function initApp() {
   }
 
   function collectKnownDataTags() {
-    const fromAgents = (agentConfigs || []).flatMap((item) => item?.tags || []);
+    return collectResourceDataTags();
+  }
+
+  function collectResourceDataTags() {
     const fromDs = (dataSources || []).flatMap((item) => item?.tags || []);
-    return normalizeDataTags([...(loadDataTagCatalog()), ...fromAgents, ...fromDs]);
+    const fromMcp = (mcpConfigs || []).flatMap((item) => item?.tags || []);
+    const fromKb = (knowledgeBases || []).flatMap((item) => item?.tags || []);
+    const fromApiKb = (apiKbConfigs || []).flatMap((item) => item?.tags || []);
+    return normalizeDataTags([...fromDs, ...fromMcp, ...fromKb, ...fromApiKb]);
   }
 
   function fillTagFilter(selectId, sourceTags) {
@@ -1007,8 +1334,10 @@ export function initApp() {
 
   let agentDraftTags = [];
   let dsDraftTags = [];
+  let mcpDraftTags = [];
   let paintAgentTags = () => {};
   let paintDsTags = () => {};
+  let paintMcpTags = () => {};
 
   function bindDataTagEditor(chipsId, inputId, suggestId, getTags, setTags) {
     const chips = document.getElementById(chipsId);
@@ -1074,9 +1403,43 @@ export function initApp() {
     localStorage.setItem('active_agent_id', activeAgentId || '');
   }
 
+  function getEnabledAgents() {
+    return (agentConfigs || []).filter((item) => item && item.enabled !== false);
+  }
+
+  /** @deprecated exclusive “对话中” removed; prefer getEnabledAgents() */
   function getActiveAgent() {
-    if (!activeAgentId) return null;
-    return (agentConfigs || []).find((item) => item.id === activeAgentId && item.enabled !== false) || null;
+    const enabled = getEnabledAgents();
+    if (!enabled.length) return null;
+    if (activeAgentId) {
+      const hit = enabled.find((item) => item.id === activeAgentId);
+      if (hit) return hit;
+    }
+    return enabled[0] || null;
+  }
+
+  function uniquePositiveIds(ids) {
+    const seen = new Set();
+    const out = [];
+    (ids || []).forEach((raw) => {
+      const id = Number(raw);
+      if (!Number.isFinite(id) || id <= 0 || seen.has(id)) return;
+      seen.add(id);
+      out.push(id);
+    });
+    return out;
+  }
+
+  function uniqueStringIds(ids) {
+    const seen = new Set();
+    const out = [];
+    (ids || []).forEach((raw) => {
+      const id = String(raw || '').trim();
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      out.push(id);
+    });
+    return out;
   }
 
   function defaultAgentToolPolicy() {
@@ -1117,10 +1480,15 @@ export function initApp() {
     };
   }
 
-  function getSkillsPayloadForAgent(agent) {
-    if (!agent) return getEnabledSkillsPayload();
-    const idSet = new Set((agent.skillIds || []).map(String));
-    if (!idSet.size) return [];
+  function getSkillsPayloadForAgents(agents) {
+    const list = Array.isArray(agents) ? agents : (agents ? [agents] : []);
+    if (!list.length) return getEnabledSkillsPayload();
+    const idSet = new Set();
+    list.forEach((agent) => {
+      (agent?.skillIds || []).forEach((id) => idSet.add(String(id)));
+    });
+    // Agent 未勾选任何 Skill 时，回退到全局已启用 Skill，避免「Skill 开了但对话里完全没下发」。
+    if (!idSet.size) return getEnabledSkillsPayload();
     return (skillConfigs || [])
       .filter((item) => item && item.enabled !== false && idSet.has(String(item.id)))
       .map((item) => ({
@@ -1132,29 +1500,66 @@ export function initApp() {
       .filter((item) => item.prompt || item.description);
   }
 
-  function getToolConfigPayloadForAgent(agent) {
+  function getSkillsPayloadForAgent(agent) {
+    return getSkillsPayloadForAgents(agent ? [agent] : []);
+  }
+
+  function getToolConfigPayloadForAgents(agents) {
     const base = getToolConfigPayload();
-    if (!agent) return base;
-    const policy = agent.toolPolicy || defaultAgentToolPolicy();
+    const list = Array.isArray(agents) ? agents : (agents ? [agents] : []);
+    if (!list.length) return base;
+    let enabled = false;
+    let maxRounds = 1;
+    let allowMcp = false;
+    let allowPipeline = false;
+    let allowSandbox = false;
+    list.forEach((agent) => {
+      const policy = agent?.toolPolicy || defaultAgentToolPolicy();
+      if (policy.enabled !== false) enabled = true;
+      maxRounds = Math.max(maxRounds, Math.min(10, Math.max(1, Number(policy.maxRounds) || 6)));
+      if (policy.allowMcp) allowMcp = true;
+      if (policy.allowPipeline) allowPipeline = true;
+      if (policy.allowSandbox !== false) allowSandbox = true;
+    });
     return {
       ...base,
-      enabled: policy.enabled !== false,
-      maxRounds: Math.min(10, Math.max(1, Number(policy.maxRounds) || base.maxRounds || 6)),
-      allowMcp: Boolean(policy.allowMcp),
-      allowPipeline: Boolean(policy.allowPipeline),
-      allowSandbox: policy.allowSandbox !== false,
+      enabled,
+      maxRounds: Math.min(10, Math.max(1, maxRounds || base.maxRounds || 6)),
+      allowMcp,
+      allowPipeline,
+      allowSandbox,
     };
   }
 
-  function getMcpServersPayloadForAgent(agent) {
+  function getToolConfigPayloadForAgent(agent) {
+    return getToolConfigPayloadForAgents(agent ? [agent] : []);
+  }
+
+  function getMcpServersPayloadForAgents(agents) {
     const enabled = (mcpConfigs || []).filter((item) => item && item.enabled !== false && item.mcpJson);
-    if (!agent) {
+    const list = Array.isArray(agents) ? agents : (agents ? [agents] : []);
+    if (!list.length) {
       return enabled.map((item) => ({ name: item.name, config: item.mcpJson }));
     }
-    if (!agent.toolPolicy?.allowMcp) return [];
-    const idSet = new Set((agent.mcpServerIds || []).map(String));
-    const picked = idSet.size ? enabled.filter((item) => idSet.has(String(item.id))) : enabled;
+    const allowAny = list.some((agent) => agent?.toolPolicy?.allowMcp);
+    if (!allowAny) return [];
+    const idSet = new Set();
+    let includeAll = false;
+    list.forEach((agent) => {
+      if (!agent?.toolPolicy?.allowMcp) return;
+      const ids = agent.mcpServerIds || [];
+      if (!ids.length) {
+        includeAll = true;
+        return;
+      }
+      ids.forEach((id) => idSet.add(String(id)));
+    });
+    const picked = includeAll ? enabled : enabled.filter((item) => idSet.has(String(item.id)));
     return picked.map((item) => ({ name: item.name, config: item.mcpJson }));
+  }
+
+  function getMcpServersPayloadForAgent(agent) {
+    return getMcpServersPayloadForAgents(agent ? [agent] : []);
   }
 
   function getPermittedChatKnowledgeBaseIds() {
@@ -1197,8 +1602,18 @@ export function initApp() {
   }
 
   function resolveChatRuntime() {
-    const agent = getActiveAgent();
-    const model = getModelForAgent(agent);
+    const agents = getEnabledAgents();
+    const agent = agents.length ? {
+      id: agents.map((item) => item.id).filter(Boolean).join(','),
+      name: agents.map((item) => item.name).filter(Boolean).join('、'),
+      tags: uniqueStringIds(agents.flatMap((item) => normalizeDataTags(item.tags))),
+      knowledgeBaseIds: uniquePositiveIds(agents.flatMap((item) => item.knowledgeBaseIds || [])),
+      dataSourceIds: uniquePositiveIds(agents.flatMap((item) => item.dataSourceIds || [])),
+    } : null;
+    // 多 Agent 并存时用平台当前模型；单个 Agent 仍优先其绑定模型
+    const model = agents.length === 1
+      ? getModelForAgent(agents[0])
+      : getActiveModel();
     const permittedKb = new Set(getPermittedChatKnowledgeBaseIds());
     const permittedDs = new Set(getPermittedChatDataSourceIds());
     const chatKbIds = (agent
@@ -1209,15 +1624,34 @@ export function initApp() {
       ? (agent.dataSourceIds || []).map(Number)
       : getSelectedChatDataSourceIds()
     ).filter((id) => Number.isFinite(id) && id > 0 && permittedDs.has(id));
+    const agentPayloads = agents.map((item) => {
+      const skills = getSkillsPayloadForAgents([item]);
+      const toolConfig = getToolConfigPayloadForAgents([item]);
+      const mcpServers = getMcpServersPayloadForAgents([item]);
+      return {
+        id: item.id,
+        name: item.name,
+        description: item.description || '',
+        tags: normalizeDataTags(item.tags),
+        knowledgeBaseIds: uniquePositiveIds(item.knowledgeBaseIds || []).filter((id) => permittedKb.has(id)),
+        dataSourceIds: uniquePositiveIds(item.dataSourceIds || []).filter((id) => permittedDs.has(id)),
+        skills,
+        toolConfig,
+        mcpServers,
+      };
+    });
     return {
       agent,
+      agents,
+      agentPayloads,
+      multiAgent: agentPayloads.length >= 1,
       model,
       chatKbIds,
       chatDsIds,
-      skills: getSkillsPayloadForAgent(agent),
-      toolConfig: getToolConfigPayloadForAgent(agent),
+      skills: getSkillsPayloadForAgents(agents),
+      toolConfig: getToolConfigPayloadForAgents(agents),
       sandboxConfig: getSandboxConfigPayload(),
-      mcpServers: getMcpServersPayloadForAgent(agent),
+      mcpServers: getMcpServersPayloadForAgents(agents),
     };
   }
 
@@ -1281,10 +1715,10 @@ export function initApp() {
                 <strong>${escapeHtml(tool.title)}</strong>
                 <code>${escapeHtml(tool.name)}</code>
               </div>
-              <span>${escapeHtml(tool.desc)}</span>
+              <p class="tool-row-desc">${escapeHtml(tool.desc)}</p>
             </div>
-            <span class="tool-toggle-state">${on ? '启用' : '停用'}</span>
-            <input type="checkbox" data-tool-id="${escapeHtml(tool.id)}" ${on ? 'checked' : ''}>
+            <span class="tool-row-switch" aria-hidden="true"></span>
+            <input type="checkbox" data-tool-id="${escapeHtml(tool.id)}" ${on ? 'checked' : ''} aria-label="${escapeHtml(tool.title)}">
           </label>`;
       }).join('');
       return `
@@ -1415,8 +1849,10 @@ export function initApp() {
   discardPersonalModels();
 
   function updateCurrentModelLabel() {
-    const agent = getActiveAgent();
-    const active = (agent ? getModelForAgent(agent) : getActiveModel())
+    const enabledAgents = getEnabledAgents();
+    const active = (enabledAgents.length === 1
+      ? getModelForAgent(enabledAgents[0])
+      : getActiveModel())
       || platformModels.find((m) => m.id === activeModelId)
       || platformModels[0]
       || null;
@@ -1557,18 +1993,56 @@ export function initApp() {
 
   const pendingChatByConversation = new Map();
 
-  function markConversationPending(conversationId, pending) {
+  function markConversationPending(conversationId, pending, controller = null) {
     if (!conversationId) return;
-    if (pending) pendingChatByConversation.set(conversationId, { startedAt: Date.now() });
-    else pendingChatByConversation.delete(conversationId);
+    if (pending) {
+      pendingChatByConversation.set(conversationId, {
+        startedAt: Date.now(),
+        controller: controller || null,
+      });
+    } else {
+      pendingChatByConversation.delete(conversationId);
+    }
   }
 
   function isConversationPending(conversationId) {
     return Boolean(conversationId && pendingChatByConversation.has(conversationId));
   }
 
+  function getPendingChat(conversationId) {
+    return conversationId ? pendingChatByConversation.get(conversationId) : null;
+  }
+
+  function abortChat(conversationId = currentConversationId) {
+    const pending = getPendingChat(conversationId);
+    if (!pending?.controller) {
+      showAppToast('当前没有进行中的生成', 'warn');
+      return false;
+    }
+    try {
+      pending.controller.abort();
+    } catch (_) { /* ignore */ }
+    return true;
+  }
+
   function syncSendingStateForCurrentConversation() {
     setSendingState(isConversationPending(currentConversationId));
+  }
+
+  function setSendingState(sending) {
+    if (!sendBtn) return;
+    // 生成中可点「中止」，不再 disabled
+    sendBtn.disabled = false;
+    sendBtn.classList.toggle('is-sending', sending);
+    sendBtn.setAttribute('aria-busy', sending ? 'true' : 'false');
+    sendBtn.title = sending ? '中止生成' : '发送';
+    sendBtn.setAttribute('aria-label', sending ? '中止生成' : '发送');
+    const hint = document.querySelector('.input-hint');
+    if (hint) {
+      hint.textContent = sending
+        ? '生成中，点击右侧方块按钮可中止'
+        : 'Enter 发送，Shift+Enter 换行';
+    }
   }
 
   function stopKbPolling() {
@@ -1732,16 +2206,21 @@ export function initApp() {
     }
   }
 
-  function buildThinkingPanel({ thinking = '', toolTraces = [], expanded = false } = {}) {
+  function buildThinkingPanel({ thinking = '', toolTraces = [], flow = [], totalDurationMs = 0, expanded = false, multiAgent = null } = {}) {
     const traces = Array.isArray(toolTraces) ? toolTraces : [];
+    const stages = Array.isArray(flow) ? flow : [];
     const thinkingText = String(thinking || '').trim();
-    if (!thinkingText && !traces.length) return null;
+    const ma = multiAgent && typeof multiAgent === 'object' ? multiAgent : null;
+    if (!thinkingText && !traces.length && !stages.length && !ma) return null;
 
     const failCount = traces.filter((item) => item && item.ok === false).length;
     const bits = [];
+    if (ma) bits.push('Multi-Agent');
     if (thinkingText) bits.push('推理');
+    if (stages.length) bits.push(`${stages.length} 个阶段`);
     if (traces.length) bits.push(`${traces.length} 个工具`);
     if (failCount > 0) bits.push(`${failCount} 失败`);
+    if (totalDurationMs > 0) bits.push(formatDurationMs(totalDurationMs));
 
     const panel = document.createElement('details');
     panel.className = 'thinking-panel';
@@ -1751,13 +2230,46 @@ export function initApp() {
     summary.className = 'thinking-panel__summary';
     summary.innerHTML = `
       <span class="thinking-panel__icon" aria-hidden="true"></span>
-      <span class="thinking-panel__title">思考过程</span>
+      <span class="thinking-panel__title">${ma ? 'Multi-Agent 编排' : '思考过程'}</span>
       <span class="thinking-panel__meta">${escapeHtml(bits.join(' · ') || '点击展开')}</span>
       <span class="thinking-panel__hint">${expanded ? '收起' : '点击展开'}</span>`;
     panel.appendChild(summary);
 
     const body = document.createElement('div');
     body.className = 'thinking-panel__body';
+
+    if (ma) {
+      const plan = ma.plan || {};
+      const workers = Array.isArray(ma.workerResults) ? ma.workerResults : [];
+      const qa = ma.qa || {};
+      const maBlock = document.createElement('div');
+      maBlock.className = 'thinking-block';
+      const taskLines = (plan.tasks || []).map((t) => {
+        const deps = (t.depends_on || []).length ? ` ← ${ (t.depends_on || []).join(',') }` : '';
+        return `- ${escapeHtml(t.id || '')} · ${escapeHtml(t.agent_name || t.agentName || '')}${escapeHtml(deps)}：${escapeHtml(t.goal || '')}`;
+      }).join('<br>');
+      const workerLines = workers.map((w) => {
+        const st = w.status === 'ok' ? '✓' : '✗';
+        return `- ${st} ${escapeHtml(w.agentName || '')}（${escapeHtml(w.taskId || '')}，${formatDurationMs(w.durationMs || 0)}）`;
+      }).join('<br>');
+      const qaLine = qa.skipped
+        ? '质检：已跳过'
+        : (`质检：${qa.pass ? '通过' : '未通过'}${Array.isArray(qa.issues) && qa.issues.length ? ' · ' + escapeHtml(qa.issues.join('；')) : ''}`);
+      maBlock.innerHTML = `
+        <div class="thinking-block__label">编排计划（${escapeHtml(plan.mode || 'mixed')}）</div>
+        <div class="thinking-ma-plan">${taskLines || '无任务'}</div>
+        <div class="thinking-block__label" style="margin-top:8px">子 Agent 执行</div>
+        <div class="thinking-ma-workers">${workerLines || '无结果'}</div>
+        <div class="thinking-block__label" style="margin-top:8px">${qaLine}</div>`;
+      body.appendChild(maBlock);
+    }
+
+    if (stages.length) {
+      const flowBlock = document.createElement('div');
+      flowBlock.className = 'thinking-flow';
+      flowBlock.innerHTML = '<div class="thinking-block__label">执行阶段</div>' + renderChatTraceFlow(stages, totalDurationMs || stages.reduce((s, x) => s + (Number(x.duration_ms) || 0), 0));
+      body.appendChild(flowBlock);
+    }
 
     if (thinkingText) {
       const thinkBlock = document.createElement('div');
@@ -1773,9 +2285,10 @@ export function initApp() {
       const tools = document.createElement('div');
       tools.className = 'message-tools';
       tools.innerHTML = '<div class="tools-label">工具 / 命令</div>' + traces.map((trace) => {
+        const agentTag = trace.agentName ? `[${trace.agentName}] ` : '';
         const args = trace.arguments ? JSON.stringify(trace.arguments) : '';
         const bodyText = formatToolTraceBody(trace);
-        return `<div class="tool-trace ${trace.ok ? 'ok' : 'error'}"><div class="tool-trace__head">${escapeHtml(trace.tool || 'tool')}</div><div class="tool-trace__args">${escapeHtml(args)}</div><div class="tool-trace__body">${escapeHtml(bodyText)}</div></div>`;
+        return `<div class="tool-trace ${trace.ok ? 'ok' : 'error'}"><div class="tool-trace__head">${escapeHtml(agentTag + (trace.tool || 'tool'))}</div><div class="tool-trace__args">${escapeHtml(args)}</div><div class="tool-trace__body">${escapeHtml(bodyText)}</div></div>`;
       }).join('');
       body.appendChild(tools);
     }
@@ -1794,6 +2307,9 @@ export function initApp() {
       skipScroll = false,
       thinking = '',
       expandThinking = false,
+      flow = null,
+      totalDurationMs = 0,
+      multiAgent = null,
     } = options;
     const welcome = document.getElementById('welcomeState');
     if (welcome) welcome.remove();
@@ -1802,6 +2318,7 @@ export function initApp() {
     const thinkingText = String(thinking || split.thinking || '').trim();
     const answerText = role === 'assistant' ? (split.answer || String(content || '')) : String(content || '');
     const traces = Array.isArray(toolTraces) ? toolTraces : [];
+    const stages = Array.isArray(flow) ? flow : [];
 
     const wrapper = document.createElement('div');
     wrapper.className = 'message' + (role === 'user' ? ' user-message' : '') + (animate ? '' : ' no-anim');
@@ -1819,7 +2336,10 @@ export function initApp() {
       const thinkingPanel = buildThinkingPanel({
         thinking: thinkingText,
         toolTraces: traces,
+        flow: stages,
+        totalDurationMs,
         expanded: expandThinking,
+        multiAgent,
       });
       if (thinkingPanel) msgContent.appendChild(thinkingPanel);
     }
@@ -1855,30 +2375,168 @@ export function initApp() {
     return wrapper;
   }
 
+  let loadingTimer = null;
+  let loadingProgressState = { stages: [], startedAt: 0, running: null };
+
+  function renderLoadingProgressList() {
+    const list = document.getElementById('loadingProgressList');
+    if (!list) return;
+    const { stages, running, startedAt } = loadingProgressState;
+    const now = Date.now();
+    const rows = [];
+    stages.forEach((stage, idx) => {
+      const ok = (stage.status || 'ok') === 'ok';
+      rows.push(`<div class="loading-progress-item is-done ${ok ? 'is-ok' : 'is-err'}">
+        <span class="loading-progress-idx">${idx + 1}</span>
+        <span class="loading-progress-name">${escapeHtml(stage.name || stage.id || '步骤')}</span>
+        <span class="loading-progress-meta">${escapeHtml(formatDurationMs(stage.duration_ms || 0))}${ok ? '' : ' · 失败'}</span>
+      </div>`);
+    });
+    if (running) {
+      const elapsed = Math.max(0, now - (running.startedAt || startedAt || now));
+      rows.push(`<div class="loading-progress-item is-running">
+        <span class="loading-progress-idx"><span class="spin" aria-hidden="true"></span></span>
+        <span class="loading-progress-name">${escapeHtml(running.name || running.id || '处理中')}</span>
+        <span class="loading-progress-meta">进行中 · ${escapeHtml(formatDurationMs(elapsed))}</span>
+      </div>`);
+    }
+    list.innerHTML = rows.length
+      ? rows.join('')
+      : '<div class="loading-progress-item is-pending"><span class="loading-progress-name">等待开始…</span></div>';
+  }
+
+  function applyChatProgressEvent(payload) {
+    if (!payload || payload.type !== 'stage') return;
+    if (payload.action === 'start') {
+      loadingProgressState.running = {
+        id: payload.id,
+        name: payload.name || payload.id,
+        startedAt: Date.now(),
+      };
+    } else if (payload.action === 'end') {
+      loadingProgressState.stages.push({
+        id: payload.id,
+        name: payload.name || payload.id,
+        duration_ms: payload.duration_ms || 0,
+        status: payload.status || 'ok',
+        error: payload.error || '',
+      });
+      if (loadingProgressState.running?.id === payload.id) {
+        loadingProgressState.running = null;
+      }
+    }
+    renderLoadingProgressList();
+  }
+
+  async function readChatSse(response, { onProgress } = {}) {
+    if (!response.body || !response.body.getReader) {
+      const data = await response.json().catch(() => ({}));
+      return { type: response.ok ? 'done' : 'error', ...data, statusCode: response.status };
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalEvent = null;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const chunks = buffer.split('\n\n');
+      buffer = chunks.pop() || '';
+      for (const chunk of chunks) {
+        const dataLines = chunk
+          .split('\n')
+          .filter((line) => line.startsWith('data:'))
+          .map((line) => line.slice(5).trim())
+          .filter(Boolean);
+        if (!dataLines.length) continue;
+        let payload = null;
+        try {
+          payload = JSON.parse(dataLines.join('\n'));
+        } catch (_) {
+          continue;
+        }
+        if (!payload || typeof payload !== 'object') continue;
+        if (payload.type === 'progress') {
+          if (typeof onProgress === 'function') onProgress(payload.stage || payload);
+        } else if (payload.type === 'done' || payload.type === 'error') {
+          finalEvent = payload;
+        }
+      }
+    }
+    if (!finalEvent) {
+      throw new Error('流式响应未返回最终结果');
+    }
+    return finalEvent;
+  }
+
   function renderLoading(conversationId = currentConversationId) {
     document.getElementById('loadingIndicator')?.remove();
+    if (loadingTimer) {
+      window.clearInterval(loadingTimer);
+      loadingTimer = null;
+    }
+    loadingProgressState = { stages: [], startedAt: Date.now(), running: null };
     const wrapper = document.createElement('div');
     wrapper.className = 'loading-message';
     wrapper.id = 'loadingIndicator';
     if (conversationId) wrapper.dataset.conversationId = conversationId;
+    const startedAt = loadingProgressState.startedAt;
     wrapper.innerHTML = `
       <div class="message-avatar bot-avatar">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
       </div>
       <div class="loading-bubble">
         <div class="loading-bubble-title"><span class="spin" aria-hidden="true"></span>正在生成回复</div>
-        <p class="loading-bubble-desc">模型处理中，请稍候…</p>
-        <div class="loading-dots" aria-hidden="true"><div class="loading-dot"></div><div class="loading-dot"></div><div class="loading-dot"></div></div>
+        <p class="loading-bubble-desc" id="loadingBubbleDesc">模型处理中，请稍候…可随时中止</p>
+        <div class="loading-progress-list" id="loadingProgressList"></div>
+        <button type="button" class="loading-abort-btn" id="loadingAbortBtn">中止</button>
       </div>`;
     messagesEl.appendChild(wrapper);
+    renderLoadingProgressList();
+    document.getElementById('loadingAbortBtn')?.addEventListener('click', () => {
+      abortChat(conversationId);
+    });
     scrollToBottom();
+    loadingTimer = window.setInterval(() => {
+      const desc = document.getElementById('loadingBubbleDesc');
+      if (!desc || !document.getElementById('loadingIndicator')) {
+        if (loadingTimer) {
+          window.clearInterval(loadingTimer);
+          loadingTimer = null;
+        }
+        return;
+      }
+      const sec = Math.floor((Date.now() - startedAt) / 1000);
+      const runningName = loadingProgressState.running?.name;
+      if (runningName) {
+        desc.textContent = `当前：${runningName} · 已等待 ${sec} 秒`;
+      } else if (sec < 8) {
+        desc.textContent = '模型处理中，请稍候…可随时中止';
+      } else if (sec < 30) {
+        desc.textContent = `已等待 ${sec} 秒，可能正在调用数据接口…可随时中止`;
+      } else {
+        desc.textContent = `已等待 ${sec} 秒：接口翻页拉数可能较慢，可点「中止」取消`;
+      }
+      renderLoadingProgressList();
+    }, 1000);
   }
 
   function removeLoading(conversationId = null) {
     const el = document.getElementById('loadingIndicator');
-    if (!el) return;
+    if (!el) {
+      if (loadingTimer) {
+        window.clearInterval(loadingTimer);
+        loadingTimer = null;
+      }
+      return;
+    }
     if (conversationId && el.dataset.conversationId && el.dataset.conversationId !== conversationId) {
       return;
+    }
+    if (loadingTimer) {
+      window.clearInterval(loadingTimer);
+      loadingTimer = null;
     }
     el.remove();
   }
@@ -1978,13 +2636,6 @@ export function initApp() {
     });
   }
 
-  function setSendingState(sending) {
-    if (!sendBtn) return;
-    sendBtn.disabled = sending;
-    sendBtn.classList.toggle('is-sending', sending);
-    sendBtn.setAttribute('aria-busy', sending ? 'true' : 'false');
-  }
-
   function getActiveModel() {
     return platformModels.find((m) => m.id === activeModelId) || null;
   }
@@ -2028,6 +2679,10 @@ export function initApp() {
   }
 
   async function sendMessage() {
+    if (isConversationPending(currentConversationId)) {
+      abortChat(currentConversationId);
+      return;
+    }
     const text = queryInput.value.trim();
     if (!text) return;
     if (text.length > 2000) {
@@ -2039,10 +2694,6 @@ export function initApp() {
       });
       return;
     }
-    if (isConversationPending(currentConversationId)) {
-      showAppToast('当前会话仍在生成回复，请稍候', 'warn');
-      return;
-    }
 
     const runtime = resolveChatRuntime();
     const active = runtime.model;
@@ -2050,8 +2701,8 @@ export function initApp() {
       showChatNotice({
         title: '尚未选择模型',
         subtitle: '发送前需要完成配置',
-        message: runtime.agent
-          ? '请先为该 Agent 选择基座模型，或在「模型配置」中选择平台模型并设为当前。'
+        message: runtime.agents?.length
+          ? '请先为 Agent 选择基座模型，或在「模型配置」中选择平台模型并设为当前。'
           : '请先在「模型配置」中选择平台模型，并点击「设为当前」。',
         type: 'warn',
         actionLabel: '去配置模型',
@@ -2082,13 +2733,18 @@ export function initApp() {
       showAppToast('会话创建失败，请重试', 'error');
       return;
     }
-    markConversationPending(requestConversationId, true);
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    markConversationPending(requestConversationId, true, controller);
     setSendingState(true);
     renderLoading(requestConversationId);
     try {
-      const res = await apiFetch('/api/chat', {
+      const res = await apiFetch('/api/chat?stream=1', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        signal: controller?.signal,
         body: JSON.stringify({
           message: text,
           model: buildModelPayload(active),
@@ -2110,15 +2766,32 @@ export function initApp() {
           agentId: runtime.agent?.id || '',
           agentName: runtime.agent?.name || '',
           agentTags: runtime.agent?.tags || [],
+          multiAgent: Boolean(runtime.multiAgent),
+          // Always send Agent list when any Agent is enabled — AgentGraph requires workers[].
+          agents: (runtime.agentPayloads || []),
           conversationId: requestConversationId,
         }),
       });
-      const j = await res.json().catch(() => ({}));
-      const answer = !res.ok
-        ? (j.answer || j.error || ('请求失败（HTTP ' + res.status + '）'))
+      const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+      let j = {};
+      if (contentType.includes('text/event-stream')) {
+        j = await readChatSse(res, {
+          onProgress: (evt) => applyChatProgressEvent(evt),
+        });
+      } else {
+        j = await res.json().catch(() => ({}));
+        if (!res.ok) j = { type: 'error', statusCode: res.status, ...j };
+        else j = { type: 'done', statusCode: res.status, ...j };
+      }
+      const failed = j.type === 'error' || (Number(j.statusCode) || 0) >= 400;
+      const answer = failed
+        ? (j.answer || j.error || ('请求失败（HTTP ' + (j.statusCode || res.status) + '）'))
         : (j.answer || '未返回结果');
-      const sources = !res.ok ? [] : (j.sources || []);
+      const sources = failed ? [] : (j.sources || []);
       const traces = j.toolTraces || [];
+      const flow = Array.isArray(j.flow) ? j.flow : loadingProgressState.stages.slice();
+      const totalDurationMs = Number(j.totalDurationMs) || 0;
+      const multiAgent = j.multiAgent || null;
       const split = splitThinkingContent(answer);
       const thinkingText = split.thinking || '';
       const answerText = split.answer || answer;
@@ -2137,20 +2810,29 @@ export function initApp() {
         removeLoading(requestConversationId);
         currentSources = sources;
         renderMessage('assistant', answerText, sources, false, traces, {
-          expandThinking: false,
+          expandThinking: Boolean(multiAgent),
           thinking: thinkingText,
+          flow,
+          totalDurationMs,
+          multiAgent,
         });
       } else {
         const conv = conversations.find((item) => item.id === requestConversationId);
         showAppToast(`会话「${conv?.title || '未命名'}」已收到回复`, 'ok');
       }
     } catch (e) {
-      const failText = '请求失败：' + (e.message || e);
+      const aborted = e?.name === 'AbortError'
+        || (typeof DOMException !== 'undefined' && e instanceof DOMException && e.name === 'AbortError')
+        || /aborted|abort/i.test(String(e?.message || ''));
+      const failText = aborted
+        ? '已中止生成。你可以修改问题后重新发送。'
+        : ('请求失败：' + (e.message || e));
       appendMessageToConversation(requestConversationId, 'assistant', failText, [], [], '');
       if (currentConversationId === requestConversationId) {
         removeLoading(requestConversationId);
         renderMessage('assistant', failText, [], false);
       }
+      if (aborted) showAppToast('已中止生成', 'ok');
     } finally {
       markConversationPending(requestConversationId, false);
       syncSendingStateForCurrentConversation();
@@ -2182,7 +2864,13 @@ export function initApp() {
   }
 
   // ===== Settings =====
+  const DISABLED_SETTINGS_PANELS = new Set(['api', 'dataprocess', 'dataoutput', 'permission', 'users']);
+
   function switchToPanel(panelId) {
+    if (DISABLED_SETTINGS_PANELS.has(panelId)) {
+      showAppToast('该功能已停用', 'warn');
+      panelId = 'model';
+    }
     if (panelId === 'users') {
       openPermissionUsersTab();
       return;
@@ -2194,7 +2882,7 @@ export function initApp() {
     }
     if (panelId === 'authz' && !isPlatformAdmin()) {
       showAppToast('仅管理员可进入授权管理', 'warn');
-      panelId = 'permission';
+      panelId = 'model';
     }
     if (panelId === 'gateway' && !isPlatformAdmin()) {
       showAppToast('仅管理员可配置逻辑模型与 Gateway 策略', 'warn');
@@ -2208,11 +2896,14 @@ export function initApp() {
       panel.classList.toggle('active', id === panelId);
     });
     if (modalTitleEl) modalTitleEl.textContent = NAV_TITLES[panelId] || '设置';
+    try {
+      window.dispatchEvent(new CustomEvent('ai-platform-panel-changed', { detail: { panelId } }));
+    } catch (_) { /* ignore */ }
     if (panelId === 'model') { loadPlatformModels().finally(() => renderModelList()); }
     if (panelId === 'gateway-usage') initGatewayUsagePanel();
     if (panelId === 'chat-trace') initChatTracePanel();
     if (panelId === 'gateway') initGatewayAdminPanel();
-    if (panelId === 'datasource') renderDataSourceList();
+    if (panelId === 'datasource') loadDataSourcesFromApi();
     if (panelId === 'dataprocess') {
       loadPipelines();
       loadPipelineRuns();
@@ -2500,6 +3191,9 @@ export function initApp() {
     applyDsCatalogDefaults('dws_dac_cost_product_v2_m', { fillUrl: true });
     dsDraftTags = [];
     paintDsTags();
+    setDsDocImportStatus('', '');
+    const docName = document.getElementById('dsDocFileName');
+    if (docName) docName.textContent = '支持 .doc / .docx / .pdf / .txt';
     const password = document.getElementById('dsPassword');
     if (password) password.placeholder = '????????';
     const token = document.getElementById('dsToken');
@@ -3013,8 +3707,10 @@ export function initApp() {
     initOverview();
   }
 
-  function renderDataSourceList() {
-    if (!dsListEl) return;
+  function renderDataSourceList(options = {}) {
+    const listEl = getDsListEl();
+    if (!listEl) return;
+    const highlightId = options.highlightId != null ? String(options.highlightId) : '';
     const search = (document.getElementById('dsSearchInput')?.value || '').toLowerCase();
     const typeFilter = document.getElementById('dsTypeFilter')?.value || '';
     const tagFilter = document.getElementById('dsTagFilter')?.value || '';
@@ -3033,10 +3729,10 @@ export function initApp() {
       return hitSearch && hitType && hitTag;
     });
     if (!list.length) {
-      dsListEl.innerHTML = '<div class="ds-empty">暂无数据源，点击上方「添加数据源」开始配置</div>';
+      listEl.innerHTML = '<div class="ds-empty">暂无数据源，点击上方「添加数据源」开始配置</div>';
       return;
     }
-    dsListEl.innerHTML = '';
+    listEl.innerHTML = '';
     list.forEach((ds) => {
       const api = isApiDs(ds);
       const cli = isCliDs(ds);
@@ -3063,7 +3759,9 @@ export function initApp() {
               <span>${isDsQueryOnly(ds) ? '仅查询·开' : '仅查询·关'}</span>
             </button>`;
       const card = document.createElement('div');
-      card.className = 'ds-card ' + (ds.status === 'connected' ? 'connected' : ds.status === 'error' ? 'error' : '');
+      const isHighlight = highlightId && String(ds.id) === highlightId;
+      card.className = 'ds-card ' + (ds.status === 'connected' ? 'connected' : ds.status === 'error' ? 'error' : '') + (isHighlight ? ' is-new' : '');
+      card.dataset.id = String(ds.id);
       card.innerHTML = `
         <div class="ds-card-header">
           <div class="ds-card-left">
@@ -3072,6 +3770,12 @@ export function initApp() {
             <span class="ds-perm-badge ${api || cli || isDsQueryOnly(ds) ? 'query-only' : 'writable'}">${api || cli || isDsQueryOnly(ds) ? '仅查询' : '可写入'}</span>
           </div>
           <div class="ds-card-actions">
+            <button class="ds-action-btn" type="button" data-ds-action="toggle-online" data-id="${ds.id}" title="上线后仅本人可用">
+              <span>${isDatasourceOnline(ds.id) ? '下线' : '上线'}</span>
+            </button>
+            <button class="ds-action-btn" type="button" data-ds-action="publish" data-id="${ds.id}" title="发布到市场需管理员审批">
+              <span>发布</span>
+            </button>
             <button class="ds-action-btn ds-action-edit" type="button" data-ds-action="edit" data-id="${ds.id}" title="编辑">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
               <span>编辑</span>
@@ -3090,12 +3794,18 @@ export function initApp() {
         <div class="ds-status-row">
           ${metaLine}
           <span class="${ds.status === 'connected' ? 'ds-status-ok' : ds.status === 'error' ? 'ds-status-error' : 'ds-status-idle'}">${ds.status === 'connected' ? '已连接' : ds.status === 'error' ? '失败' : '未测试'}</span>
+          ${lifecycleBadgeHtml('datasource', ds.id, isDatasourceOnline(ds.id))}
         </div>
         <div class="ds-info-row">
           ${infoLine}
         </div>
         ${tagLine}`;
-      dsListEl.appendChild(card);
+      listEl.appendChild(card);
+      if (isHighlight) {
+        requestAnimationFrame(() => {
+          card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        });
+      }
     });
   }
 
@@ -3105,6 +3815,7 @@ export function initApp() {
     return {
       name: '',
       description: '',
+      tags: [],
       chunk_mode: 'recursive',
       chunk_size: 500,
       chunk_overlap: 50,
@@ -3262,6 +3973,9 @@ export function initApp() {
         <input class="form-input" id="${id('kbName')}" value="${escapeHtml(config.name || '')}" placeholder="如：产品文档库">
         <label class="form-label" for="${id('kbDescription')}">描述 <span class="form-label-optional">(可选)</span></label>
         <textarea class="form-textarea kb-desc-input" id="${id('kbDescription')}" rows="2" placeholder="简要说明知识库用途">${escapeHtml(config.description || '')}</textarea>
+        <label class="form-label" for="${id('kbTags')}">数据标签 <span class="form-label-optional">(可选)</span></label>
+        <input class="form-input" id="${id('kbTags')}" value="${escapeHtml(normalizeDataTags(config.tags).join(', '))}" placeholder="逗号分隔，如：成本, 合同">
+        <p class="kb-config-inline-hint">供 Agent 数据标签选择与匹配。</p>
       </div>` : '';
 
     const credentialsSection = showCredentials ? `
@@ -3381,6 +4095,7 @@ export function initApp() {
     if (includeBasic) {
       payload.name = fieldValue('kbName');
       payload.description = fieldValue('kbDescription');
+      payload.tags = normalizeDataTags(fieldValue('kbTags'));
     }
     return payload;
   }
@@ -3423,6 +4138,7 @@ export function initApp() {
       apiKey: config.apiKey || '',
       datasetId: config.datasetId || '',
       headers: config.headers || '',
+      tags: normalizeDataTags(config.tags),
     };
     return `
       <div class="kb-config-stack">
@@ -3457,6 +4173,9 @@ export function initApp() {
           </div>
           <label class="form-label" for="modalApiHeaders">请求 Header <span class="form-label-optional">(JSON，可选)</span></label>
           <textarea class="form-textarea" id="modalApiHeaders" rows="2" placeholder='{"X-Tenant-Id":"tenant-001"}'>${escapeHtml(value.headers)}</textarea>
+          <label class="form-label" for="modalApiTags">数据标签 <span class="form-label-optional">(可选)</span></label>
+          <input class="form-input" id="modalApiTags" value="${escapeHtml(normalizeDataTags(value.tags).join(', '))}" placeholder="逗号分隔，如：成本, 合同">
+          <p class="kb-config-inline-hint">供 Agent 数据标签选择与匹配。</p>
         </div>
       </div>`;
   }
@@ -3469,6 +4188,7 @@ export function initApp() {
       apiKey: document.getElementById('modalApiKey')?.value.trim() || '',
       datasetId: getFieldValue('modalApiDatasetId'),
       headers: document.getElementById('modalApiHeaders')?.value.trim() || '',
+      tags: normalizeDataTags(getFieldValue('modalApiTags')),
     };
   }
 
@@ -4175,19 +4895,20 @@ export function initApp() {
   function updateChatDataSourceOptions() {
     const list = document.getElementById('chatDsPickerList');
     if (!list) return;
-    const permittedIds = getPermittedChatDataSourceIds();
+    const onlineSources = (dataSources || []).filter((ds) => isDatasourceOnline(ds.id));
+    const permittedIds = getPermittedChatDataSourceIds().filter((id) => isDatasourceOnline(id));
     let selected = loadStoredChatDataSourceIds().filter((id) => permittedIds.includes(id));
     if (!selected.length && permittedIds.length) {
       selected = permittedIds.slice();
     }
     const selectedSet = new Set(selected);
-    if (!dataSources.length) {
-      list.innerHTML = '<div class="chat-kb-picker-empty">暂无数据源权限</div>';
+    if (!onlineSources.length) {
+      list.innerHTML = '<div class="chat-kb-picker-empty">暂无已上线数据源</div>';
       saveSelectedChatDataSourceIds([]);
       syncChatDsPickerButton([]);
       return;
     }
-    list.innerHTML = dataSources.map((ds) => `
+    list.innerHTML = onlineSources.map((ds) => `
       <label class="chat-kb-picker-item">
         <input type="checkbox" data-ds-id="${ds.id}"${selectedSet.has(Number(ds.id)) ? ' checked' : ''}>
         <span>${escapeHtml(ds.name)} <small style="color:var(--text-muted)">(${escapeHtml(isApiDs(ds) ? 'HTTP接口' : ds.type)} · ${isApiDs(ds) || isDsQueryOnly(ds) ? '仅查询' : '可写入'})</small></span>
@@ -4943,6 +5664,8 @@ export function initApp() {
     if (title) title.textContent = item ? '修改 MCP 服务器' : '添加 MCP 服务器';
     if (name) name.value = item?.name || '';
     if (description) description.value = item?.description || '';
+    mcpDraftTags = normalizeDataTags(item?.tags);
+    paintMcpTags();
     if (jsonEditor) jsonEditor.value = JSON.stringify(normalizeLegacyMcpConfig(item), null, 2);
     const enabledValue = item?.enabled === false ? 'false' : 'true';
     const radio = document.querySelector(`#addMcpModal input[name="mcpEnabled"][value="${enabledValue}"]`);
@@ -5035,6 +5758,7 @@ export function initApp() {
       id: existing?.id || 'mcp_' + Date.now(),
       name,
       description,
+      tags: normalizeDataTags(mcpDraftTags),
       mcpJson,
       enabled,
       connectionStatus: 'connected',
@@ -5047,6 +5771,7 @@ export function initApp() {
       mcpConfigs.push(value);
     }
     persistMcpData();
+    rememberDataTags(value.tags);
     closeMcpModal();
     initMcpPanel();
     initOverview();
@@ -5065,20 +5790,28 @@ export function initApp() {
       list.innerHTML = '<div class="doc-empty-hint">暂无 MCP，可自行添加或从下方市场安装。</div>';
       return;
     }
-    list.innerHTML = mcpConfigs.map((item) => `
+    list.innerHTML = mcpConfigs.map((item) => {
+      const online = item.enabled !== false;
+      return `
       <div class="integration-row">
         <div class="integration-main">
           <strong>${escapeHtml(item.name)}</strong>
           <span>${escapeHtml(item.description || item.endpoint || '市场安装')}</span>
+          ${normalizeDataTags(item.tags).length
+            ? `<div class="ds-tag-row">${normalizeDataTags(item.tags).map((tag) => `<span class="data-tag">${escapeHtml(tag)}</span>`).join('')}</div>`
+            : ''}
+          ${lifecycleBadgeHtml('mcp', item.id, online)}
         </div>
         <span class="connection-badge ${item.connectionStatus === 'connected' ? 'connected' : ''}">${item.connectionStatus === 'connected' ? '连接通过' : '未校验'}</span>
-        <span class="integration-status ${item.enabled === false ? 'offline' : 'online'}">${item.enabled === false ? '失效' : '生效'}</span>
+        <span class="integration-status ${online ? 'online' : 'offline'}">${online ? '已上线' : '未上线'}</span>
         <div class="integration-actions">
-          <button data-mcp-action="toggle" data-id="${escapeHtml(item.id)}">${item.enabled === false ? '设为生效' : '设为失效'}</button>
+          <button data-mcp-action="toggle" data-id="${escapeHtml(item.id)}">${online ? '下线' : '上线'}</button>
+          <button data-mcp-action="publish" data-id="${escapeHtml(item.id)}">发布</button>
           <button data-mcp-action="edit" data-id="${escapeHtml(item.id)}">修改</button>
           <button class="danger" data-mcp-action="delete" data-id="${escapeHtml(item.id)}">删除</button>
         </div>
-      </div>`).join('');
+      </div>`;
+    }).join('');
   }
 
   function appendCustomMcpMarketCards() {
@@ -5102,10 +5835,12 @@ export function initApp() {
 
   function renderMcpMarket() {
     appendCustomMcpMarketCards();
+    renderSharedCatalogCards('mcpMarketGrid', 'mcp', 'btn-install-shared-mcp');
     const panel = document.getElementById('panel-mcp');
     const role = document.getElementById('mcpRoleMode')?.value || 'user';
     panel?.querySelectorAll('.market-admin-only').forEach((el) => { el.hidden = role !== 'admin'; });
     document.querySelectorAll('#mcpMarketGrid .mcp-market-card').forEach((card, index) => {
+      if (card.dataset.sharedMarket === '1') return;
       const install = card.querySelector('.btn-install-mcp');
       const id = card.dataset.marketId || install?.dataset.mcp || ('mcp_' + index);
       card.dataset.marketId = id;
@@ -5138,6 +5873,181 @@ export function initApp() {
   function initMcpPanel() {
     renderMcpList();
     renderMcpMarket();
+    refreshSharedMarketCatalog('mcp').then(() => renderMcpMarket()).catch(() => {});
+  }
+
+  // ===== Shared market publish / catalog / approval =====
+  const MARKET_TYPE_LABELS = {
+    skill: 'Skill',
+    mcp: 'MCP',
+    agent: 'Agent',
+    datasource: '数据源',
+  };
+  let myMarketListings = [];
+  const sharedMarketCatalog = {
+    skill: [],
+    mcp: [],
+    agent: [],
+    datasource: [],
+  };
+  const RESOURCE_TYPES_FOR_MARKET = ['skill', 'mcp', 'agent', 'datasource'];
+
+  function loadDsOnlineMap() {
+    try {
+      const raw = JSON.parse(localStorage.getItem('datasource_online_map') || '{}');
+      return raw && typeof raw === 'object' ? raw : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function saveDsOnlineMap(map) {
+    localStorage.setItem('datasource_online_map', JSON.stringify(map || {}));
+  }
+
+  function isDatasourceOnline(dsId) {
+    const map = loadDsOnlineMap();
+    const key = String(dsId);
+    if (Object.prototype.hasOwnProperty.call(map, key)) return map[key] !== false;
+    return true;
+  }
+
+  function setDatasourceOnline(dsId, online) {
+    const map = loadDsOnlineMap();
+    map[String(dsId)] = Boolean(online);
+    saveDsOnlineMap(map);
+  }
+
+  async function marketApi(path, options = {}) {
+    const res = await apiFetch('/api/market' + path, options);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const detail = typeof data.detail === 'string' ? data.detail : (data.detail ? JSON.stringify(data.detail) : '');
+      throw new Error(detail || ('请求失败 ' + res.status));
+    }
+    return data;
+  }
+
+  async function refreshMyMarketListings() {
+    try {
+      myMarketListings = await marketApi('/listings?mine=1');
+      if (!Array.isArray(myMarketListings)) myMarketListings = [];
+    } catch (_) {
+      myMarketListings = [];
+    }
+    return myMarketListings;
+  }
+
+  async function refreshSharedMarketCatalog(type) {
+    const q = type ? ('?type=' + encodeURIComponent(type)) : '';
+    const rows = await marketApi('/catalog' + q);
+    const list = Array.isArray(rows) ? rows : [];
+    if (type) {
+      sharedMarketCatalog[type] = list;
+    } else {
+      RESOURCE_TYPES_FOR_MARKET.forEach((t) => {
+        sharedMarketCatalog[t] = list.filter((item) => item.resource_type === t);
+      });
+    }
+    return list;
+  }
+
+  function findMyListing(resourceType, sourceId) {
+    return (myMarketListings || []).find(
+      (item) => item.resource_type === resourceType && String(item.source_id) === String(sourceId)
+    ) || null;
+  }
+
+  function lifecycleBadgeHtml(resourceType, sourceId, enabledOnline) {
+    const listing = findMyListing(resourceType, sourceId);
+    const parts = [];
+    if (enabledOnline) {
+      parts.push('<span class="lifecycle-badge is-online">已上线</span>');
+    } else {
+      parts.push('<span class="lifecycle-badge is-draft">未上线</span>');
+    }
+    if (listing) {
+      const st = listing.publish_status;
+      if (st === 'pending_approval') parts.push('<span class="lifecycle-badge is-pending">待审批</span>');
+      else if (st === 'approved') parts.push('<span class="lifecycle-badge is-market">已上市场</span>');
+      else if (st === 'rejected') parts.push('<span class="lifecycle-badge is-rejected">已驳回</span>');
+      else if (st === 'market_offline') parts.push('<span class="lifecycle-badge is-offline">市场下线</span>');
+    }
+    return `<div class="lifecycle-badges">${parts.join('')}</div>`;
+  }
+
+  async function publishToMarket({ resourceType, sourceId, name, description, payload, tags, version }) {
+    const row = await marketApi('/publish', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        resource_type: resourceType,
+        source_id: String(sourceId),
+        name,
+        description: description || '',
+        version: version || '1.0',
+        payload: payload || {},
+        tags: tags || [],
+      }),
+    });
+    await refreshMyMarketListings();
+    return row;
+  }
+
+  async function installFromMarket(listingId) {
+    const result = await marketApi('/' + listingId + '/install', { method: 'POST' });
+    await hydrateWorkspaceFromServer();
+    applyWorkspaceToMemory();
+    if (result.resource_type === 'datasource') {
+      await loadDataSourcesFromApi();
+    }
+    return result;
+  }
+
+  function renderSharedCatalogCards(gridId, resourceType, installClass) {
+    const grid = document.getElementById(gridId);
+    if (!grid) return;
+    grid.querySelectorAll('[data-shared-market="1"]').forEach((node) => node.remove());
+    const installedKeys = new Set();
+    if (resourceType === 'skill') {
+      (skillConfigs || []).forEach((item) => {
+        if (item.marketListingId) installedKeys.add(String(item.marketListingId));
+        if (item.marketId) installedKeys.add(String(item.marketId));
+      });
+    } else if (resourceType === 'mcp') {
+      (mcpConfigs || []).forEach((item) => {
+        if (item.marketListingId) installedKeys.add(String(item.marketListingId));
+        if (item.marketId) installedKeys.add(String(item.marketId));
+      });
+    } else if (resourceType === 'agent') {
+      (agentConfigs || []).forEach((item) => {
+        if (item.marketListingId) installedKeys.add(String(item.marketListingId));
+      });
+    }
+    (sharedMarketCatalog[resourceType] || []).forEach((item) => {
+      const key = 'market_' + item.id;
+      const card = document.createElement('div');
+      card.className = resourceType === 'mcp' ? 'mcp-market-card' : 'skill-market-card';
+      card.dataset.sharedMarket = '1';
+      card.dataset.listingId = String(item.id);
+      const tags = (item.tags || []).map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join('');
+      const installed = installedKeys.has(key);
+      card.innerHTML = `
+        <div class="${resourceType === 'mcp' ? 'mcp-market-icon' : 'skill-market-header'}">${
+          resourceType === 'mcp'
+            ? '📦'
+            : `<span class="skill-market-icon">🛒</span><span class="skill-market-name">${escapeHtml(item.name)}</span>`
+        }</div>
+        ${resourceType === 'mcp' ? `<div class="mcp-market-name">${escapeHtml(item.name)}</div>` : ''}
+        <div class="${resourceType === 'mcp' ? 'mcp-market-desc' : 'skill-market-desc'}">${escapeHtml(item.description || '市场共享资源')}</div>
+        <div class="${resourceType === 'mcp' ? 'mcp-market-tags' : 'skill-market-tags'}">
+          <span class="tag market-type-tag market-type-${escapeHtml(item.resource_type)}">${escapeHtml(MARKET_TYPE_LABELS[item.resource_type] || item.resource_type)}</span>
+          ${tags}
+        </div>
+        <div class="skill-market-meta">v${escapeHtml(item.version || '1.0')} · ${escapeHtml(item.owner_username || '用户')}</div>
+        <button class="${installClass}" data-listing-id="${item.id}" ${installed ? 'disabled' : ''}>${installed ? '已安装' : '安装'}</button>`;
+      grid.appendChild(card);
+    });
   }
 
   // ===== Skill management and market =====
@@ -5177,6 +6087,51 @@ export function initApp() {
   function closeSkillModal() {
     document.getElementById('addSkillModal')?.classList.remove('open');
     editingSkillId = null;
+  }
+
+  async function optimizeSkillPromptFromModal() {
+    const promptEl = document.getElementById('skillPrompt');
+    const draft = promptEl?.value.trim() || '';
+    if (draft.length < 8) {
+      showAppToast('请先在执行说明中简要描述问题或约束，再点 AI 优化', 'warn');
+      promptEl?.focus();
+      return;
+    }
+    const btn = document.getElementById('optimizeSkillPromptBtn');
+    const name = document.getElementById('skillName')?.value.trim() || '';
+    const description = document.getElementById('skillDescription')?.value.trim() || '';
+    if (btn) {
+      btn.disabled = true;
+      btn.classList.add('is-loading');
+      btn.textContent = '优化中…';
+    }
+    try {
+      const res = await apiFetch('/api/skills/optimize-prompt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, description, draft }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const detail = typeof data.detail === 'string' ? data.detail : (data.detail?.[0]?.msg || data.error);
+        throw new Error(detail || `优化失败 (${res.status})`);
+      }
+      const optimized = String(data.prompt || '').trim();
+      if (!optimized) throw new Error('未返回优化结果');
+      if (promptEl) {
+        promptEl.value = optimized;
+        promptEl.focus();
+      }
+      showAppToast('已用 AI 优化执行说明，请确认后保存', 'ok');
+    } catch (error) {
+      showAppToast(error.message || 'AI 优化失败', 'error');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.classList.remove('is-loading');
+        btn.textContent = 'AI 优化';
+      }
+    }
   }
 
   function saveSkillFromModal() {
@@ -5230,23 +6185,28 @@ export function initApp() {
       list.innerHTML = '<div class="doc-empty-hint">暂无 Skill，可自行创建或从下方市场安装。</div>';
       return;
     }
-    list.innerHTML = skillConfigs.map((item) => `
+    list.innerHTML = skillConfigs.map((item) => {
+      const online = item.enabled !== false;
+      return `
       <div class="integration-row">
         <div class="integration-main">
           <strong>${escapeHtml(item.name)}</strong>
           <span>${escapeHtml(item.description || item.prompt || '自定义Skill')}</span>
+          ${lifecycleBadgeHtml('skill', item.id, online)}
         </div>
-        <span class="integration-status ${item.enabled === false ? 'offline' : 'online'}">${item.enabled === false ? '已停用' : '已启用'}</span>
+        <span class="integration-status ${online ? 'online' : 'offline'}">${online ? '已上线' : '未上线'}</span>
         <div class="integration-actions">
-          <button data-skill-action="toggle" data-id="${escapeHtml(item.id)}">${item.enabled === false ? '启用' : '停用'}</button>
+          <button data-skill-action="toggle" data-id="${escapeHtml(item.id)}">${online ? '下线' : '上线'}</button>
+          <button data-skill-action="publish" data-id="${escapeHtml(item.id)}">发布</button>
           <button data-skill-action="edit" data-id="${escapeHtml(item.id)}">修改</button>
           <button class="danger" data-skill-action="delete" data-id="${escapeHtml(item.id)}">删除</button>
         </div>
-      </div>`).join('');
+      </div>`;
+    }).join('');
   }
 
   function appendCustomSkillMarketCards() {
-    const grid = document.querySelector('#panel-skill .skill-market-grid');
+    const grid = document.getElementById('skillMarketGrid') || document.querySelector('#panel-skill .skill-market-grid');
     if (!grid) return;
     grid.querySelectorAll('[data-custom-market="skill"]').forEach((node) => node.remove());
     customSkillMarket.forEach((item) => {
@@ -5255,7 +6215,7 @@ export function initApp() {
       card.dataset.customMarket = 'skill';
       card.dataset.marketId = item.id;
       card.innerHTML = `
-        <div class="skill-market-header"><span class="skill-market-icon">?? /span><span class="skill-market-name">${escapeHtml(item.name)}</span></div>
+        <div class="skill-market-header"><span class="skill-market-icon">📦</span><span class="skill-market-name">${escapeHtml(item.name)}</span></div>
         <div class="skill-market-desc">${escapeHtml(item.description || '管理员发布的 Skill')}</div>
         <div class="skill-market-tags"><span class="tag">${escapeHtml(item.category || '自定义')}</span></div>
         <div class="skill-market-meta">v${escapeHtml(item.version || '1.0')} · 作者：官方</div>
@@ -5266,10 +6226,12 @@ export function initApp() {
 
   function renderSkillMarket() {
     appendCustomSkillMarketCards();
+    renderSharedCatalogCards('skillMarketGrid', 'skill', 'btn-install-shared-skill');
     const panel = document.getElementById('panel-skill');
     const role = document.getElementById('skillRoleMode')?.value || 'user';
     panel?.querySelectorAll('.market-admin-only').forEach((el) => { el.hidden = role !== 'admin'; });
     document.querySelectorAll('#panel-skill .skill-market-card').forEach((card, index) => {
+      if (card.dataset.sharedMarket === '1') return;
       const install = card.querySelector('.btn-install-skill');
       const id = card.dataset.marketId || install?.dataset.skill || ('skill_' + index);
       card.dataset.marketId = id;
@@ -5312,10 +6274,12 @@ export function initApp() {
     if (changed) persistSkillData();
   }
 
-  function initSkillPanel() {
+  async function initSkillPanel() {
     ensureMarketSkillPrompts();
+    await refreshMyMarketListings();
     renderSkillList();
     renderSkillMarket();
+    refreshSharedMarketCatalog('skill').then(() => renderSkillMarket()).catch(() => {});
   }
 
   // ===== Agent management =====
@@ -5466,6 +6430,7 @@ export function initApp() {
       tasks.push(loadDataSourcesFromApi().catch(() => {}));
     }
     await Promise.all(tasks);
+    paintAgentTags();
   }
 
   async function openAgentModal(item = null) {
@@ -5557,9 +6522,7 @@ export function initApp() {
     } else {
       agentConfigs.push(payload);
     }
-    if (payload.enabled !== false) {
-      activeAgentId = payload.id;
-    } else if (activeAgentId === payload.id) {
+    if (payload.enabled === false && activeAgentId === payload.id) {
       activeAgentId = '';
     }
     persistAgentData();
@@ -5571,7 +6534,7 @@ export function initApp() {
     showAppToast(
       payload.enabled === false
         ? (existing ? 'Agent 已更新（已停用）' : 'Agent 已创建（未启用）')
-        : (existing ? 'Agent 已更新，对话将自动使用' : 'Agent 已创建并启用，可直接对话'),
+        : (existing ? 'Agent 已更新，启用后即参与对话' : 'Agent 已创建并启用，将参与对话'),
       'ok',
     );
   }
@@ -5582,7 +6545,7 @@ export function initApp() {
     if (!list) return;
     const keyword = (document.getElementById('agentSearchInput')?.value || '').trim().toLowerCase();
     const tagFilter = document.getElementById('agentTagFilter')?.value || '';
-    fillTagFilter('agentTagFilter', (agentConfigs || []).flatMap((item) => item?.tags || []));
+    fillTagFilter('agentTagFilter', collectResourceDataTags());
     if (tagFilter) {
       const select = document.getElementById('agentTagFilter');
       if (select) select.value = tagFilter;
@@ -5596,9 +6559,11 @@ export function initApp() {
       return hitSearch && hitTag;
     });
     if (summary) {
-      const activeName = getActiveAgent()?.name;
+      const enabledCount = getEnabledAgents().length;
       summary.textContent = all.length
-        ? (`共 ${all.length} 个` + (activeName ? ` · 当前对话：${activeName}` : ' · 启用后即可对话'))
+        ? (`共 ${all.length} 个 · 已启用 ${enabledCount} 个` + (enabledCount >= 2
+          ? '，对话将 Multi-Agent 编排'
+          : (enabledCount ? '，参与对话' : '，启用后即可对话')))
         : '启用后即可在对话中使用';
     }
     if (!filtered.length) {
@@ -5624,54 +6589,68 @@ export function initApp() {
         ...(normalizeDataTags(item.tags).map((tag) => ({ label: tag, tone: 'tag' }))),
         item.toolPolicy?.enabled === false ? { label: '无工具', tone: 'warn' } : null,
       ].filter(Boolean);
-      const active = item.id === activeAgentId;
       const disabled = item.enabled === false;
       return `
-      <article class="agent-card${active ? ' is-active' : ''}${disabled ? ' is-disabled' : ''}">
+      <article class="agent-card${disabled ? ' is-disabled' : ''}">
         <div class="agent-card-top">
           <div class="agent-card-title-wrap">
             <h4 class="agent-card-title">${escapeHtml(item.name)}</h4>
             <div class="agent-card-badges">
-              ${active ? '<span class="agent-badge agent-badge-active">对话中</span>' : ''}
-              <span class="agent-badge ${disabled ? 'agent-badge-off' : 'agent-badge-on'}">${disabled ? '已停用' : '已启用'}</span>
+              <span class="agent-badge ${disabled ? 'agent-badge-off' : 'agent-badge-on'}">${disabled ? '未上线' : '已上线'}</span>
             </div>
           </div>
           <p class="agent-card-desc">${escapeHtml(item.description || '未填写说明')}</p>
+          ${lifecycleBadgeHtml('agent', item.id, !disabled)}
         </div>
         <div class="agent-card-chips">
           ${chips.map((chip) => `<span class="agent-chip agent-chip-${chip.tone}">${escapeHtml(chip.label)}</span>`).join('')}
         </div>
         <div class="agent-card-actions">
           <button type="button" class="agent-action-primary" data-agent-action="edit" data-id="${escapeHtml(item.id)}">编辑</button>
-          <button type="button" data-agent-action="toggle" data-id="${escapeHtml(item.id)}">${disabled ? '启用' : '停用'}</button>
+          <button type="button" data-agent-action="toggle" data-id="${escapeHtml(item.id)}">${disabled ? '上线' : '下线'}</button>
+          <button type="button" data-agent-action="publish" data-id="${escapeHtml(item.id)}">发布</button>
           <button type="button" class="danger" data-agent-action="delete" data-id="${escapeHtml(item.id)}">删除</button>
         </div>
       </article>`;
     }).join('');
   }
 
-  function initAgentPanel() {
+  function renderAgentMarket() {
+    renderSharedCatalogCards('agentMarketGrid', 'agent', 'btn-install-shared-agent');
+  }
+
+  function renderDatasourceMarket() {
+    renderSharedCatalogCards('datasourceMarketGrid', 'datasource', 'btn-install-shared-datasource');
+  }
+
+  async function initAgentPanel() {
+    await refreshMyMarketListings();
     renderAgentList();
+    renderAgentMarket();
+    refreshSharedMarketCatalog('agent').then(() => renderAgentMarket()).catch(() => {});
   }
 
   function syncActiveAgent() {
-    const enabled = (agentConfigs || []).filter((item) => item && item.enabled !== false);
-    const nextId = enabled.some((item) => item.id === activeAgentId)
-      ? activeAgentId
-      : (enabled[0]?.id || '');
-    if (nextId !== activeAgentId) {
-      activeAgentId = nextId;
-      persistAgentData();
-    }
-    return enabled;
+    // Exclusive “对话中” removed: all enabled agents are used together.
+    return getEnabledAgents();
   }
 
   function syncChatAgentPickerButton() {
     const btn = document.getElementById('chatAgentPickerBtn');
     if (!btn) return;
-    const agent = getActiveAgent();
-    btn.textContent = agent ? ('Agent：' + agent.name) : '暂无 Agent';
-    btn.title = agent ? (agent.description || agent.name) : '启用 Agent 后将自动用于对话';
+    const enabled = getEnabledAgents();
+    if (!enabled.length) {
+      btn.textContent = '暂无 Agent';
+      btn.title = '启用 Agent 后将自动用于对话';
+      return;
+    }
+    if (enabled.length === 1) {
+      btn.textContent = 'Agent：' + enabled[0].name;
+      btn.title = enabled[0].description || enabled[0].name;
+      return;
+    }
+    btn.textContent = `Agent：已启用 ${enabled.length} 个`;
+    btn.title = enabled.map((item) => item.name).join('、');
   }
 
   function updateChatAgentOptions() {
@@ -5680,6 +6659,7 @@ export function initApp() {
   }
 
   function setActiveAgent(id) {
+    // Kept for compatibility; no longer exclusive — chat uses all enabled agents.
     activeAgentId = id || '';
     persistAgentData();
     updateChatAgentOptions();
@@ -6646,16 +7626,39 @@ export function initApp() {
   }
 
   // usage panel kept
+  let gatewayUsageAbort = null;
 
   async function loadGatewayUsage() {
     const box = document.getElementById('gatewayUsageList');
     if (!box) return;
     const groupBy = document.getElementById('gatewayUsageGroupBy')?.value || 'model';
+    const loadId = String(Date.now());
+    box.dataset.loadId = loadId;
     box.innerHTML = '<div class="doc-empty-hint">加载中…</div>';
+    if (gatewayUsageAbort) {
+      try { gatewayUsageAbort.abort(); } catch (_) { /* ignore */ }
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    gatewayUsageAbort = controller;
+    const timer = controller
+      ? window.setTimeout(() => {
+        try { controller.abort(); } catch (_) { /* ignore */ }
+      }, 15000)
+      : null;
     try {
-      const res = await apiFetch('/api/gateway/v1/usage?group_by=' + encodeURIComponent(groupBy));
+      if (!getAuthToken()) {
+        throw new Error('未登录或登录已过期，请重新登录后点击刷新');
+      }
+      const res = await apiFetch(
+        '/api/gateway/v1/usage?group_by=' + encodeURIComponent(groupBy),
+        controller ? { signal: controller.signal } : {}
+      );
       const data = await res.json().catch(() => ({}));
+      if (box.dataset.loadId !== loadId) return;
       if (!res.ok) {
+        if (res.status === 401) {
+          throw new Error('登录已过期，请重新登录后点击刷新');
+        }
         const detail = typeof data.detail === 'string'
           ? data.detail
           : (data.detail?.message || data.message || `加载失败 (${res.status})`);
@@ -6682,7 +7685,15 @@ export function initApp() {
           </div>
         </div>`).join('');
     } catch (error) {
+      if (box.dataset.loadId !== loadId) return;
+      if (error?.name === 'AbortError') {
+        box.innerHTML = '<div class="doc-empty-hint">加载超时，请点击刷新重试</div>';
+        return;
+      }
       box.innerHTML = `<div class="doc-empty-hint">${escapeHtml(error.message || '加载失败')}</div>`;
+    } finally {
+      if (timer) window.clearTimeout(timer);
+      if (gatewayUsageAbort === controller) gatewayUsageAbort = null;
     }
   }
 
@@ -6706,14 +7717,240 @@ export function initApp() {
     return `${(n / 1000).toFixed(n < 10000 ? 2 : 1)} s`;
   }
 
+  function formatTraceJson(value, limit = 4000) {
+    if (value == null || value === '') return '';
+    let text = '';
+    try {
+      text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+    } catch (e) {
+      text = String(value);
+    }
+    if (text.length > limit) return `${text.slice(0, limit - 1)}…`;
+    return text;
+  }
+
+  function renderTraceIoBlock(request, response, errorText) {
+    const reqText = formatTraceJson(request);
+    const resText = formatTraceJson(response);
+    if (!reqText && !resText && !errorText) return '';
+    return `<div class="chat-trace-io">
+      ${reqText ? `<div class="chat-trace-io__col"><div class="chat-trace-io__label">入参</div><pre class="chat-trace-io__pre">${escapeHtml(reqText)}</pre></div>` : ''}
+      ${resText || errorText ? `<div class="chat-trace-io__col"><div class="chat-trace-io__label">返参</div><pre class="chat-trace-io__pre">${escapeHtml(resText || errorText || '')}</pre></div>` : ''}
+    </div>`;
+  }
+
+  function stageApiRequest(stage) {
+    const detail = stage?.detail && typeof stage.detail === 'object' ? stage.detail : {};
+    const api = detail.api && typeof detail.api === 'object' ? detail.api : null;
+    if (!api) return null;
+    return api.request || api.params || null;
+  }
+
+  function stageApiResponse(stage) {
+    const detail = stage?.detail && typeof stage.detail === 'object' ? stage.detail : {};
+    const api = detail.api && typeof detail.api === 'object' ? detail.api : null;
+    if (!api) return null;
+    if (api.response) return api.response;
+    if (stage?.error) return { error: stage.error };
+    return null;
+  }
+
   function stageParticipant(stage) {
     const id = String(stage?.id || '');
     const name = String(stage?.name || '');
-    if (id === 'rag' || name.includes('知识库')) return 'knowledge.retrieve';
-    if (id.startsWith('tool_') || name.startsWith('工具')) return 'run_tool_chat';
-    if (id.startsWith('llm') || name.includes('LLM') || name.includes('模型')) return 'Gateway';
-    if (id === 'context') return 'POST /api/chat';
-    return 'POST /api/chat';
+    const detail = stage?.detail && typeof stage.detail === 'object' ? stage.detail : {};
+    const api = detail.api && typeof detail.api === 'object' ? detail.api : null;
+    const agentName = String(detail.agentName || detail.agent_name || '').trim();
+    if (id.startsWith('ma_supervisor') || name.includes('Supervisor')) return 'Supervisor';
+    if (id.startsWith('ma_worker') || name.startsWith('子 Agent') || name.startsWith('Agent：') || name.startsWith('Agent:')) {
+      return agentName || (name.includes('：') ? name.split('：').slice(1).join('：').trim() : (name.includes(':') ? name.split(':').slice(1).join(':').trim() : name)) || '子 Agent';
+    }
+    if (id.startsWith('ma_reduce') || name === '汇总') return '汇总';
+    if (id.startsWith('ma_qa') || name.includes('质检')) return '质检';
+    if (api) {
+      return api.datasourceName || api.virtualTable || api.url || 'API';
+    }
+    if (id === 'rag' || name.includes('知识库')) return '知识库';
+    if (id.startsWith('tool_') || name.startsWith('工具') || name.startsWith('接口')) {
+      return detail.tool || '工具';
+    }
+    if (id.startsWith('llm') || name.includes('LLM') || name.includes('模型')) return '模型';
+    if (agentName) return agentName;
+    if (id === 'context') return '会话入口';
+    return '编排';
+  }
+
+  function stageInnerTrack(stage) {
+    const id = String(stage?.id || '');
+    const name = String(stage?.name || '');
+    const sep = id.indexOf('__');
+    if (!id.startsWith('ma_worker') || sep < 0) return '';
+    const innerId = id.slice(sep + 2);
+    if (innerId.startsWith('llm') || name.includes('LLM') || name.includes('模型')) return 'model';
+    return 'tool';
+  }
+
+  function stageNodeExtra(stage, opts) {
+    const detail = stage?.detail && typeof stage.detail === 'object' ? stage.detail : {};
+    const api = detail.api && typeof detail.api === 'object' ? detail.api : null;
+    const bits = [];
+    if (!opts?.omitAgent && (detail.agentName || detail.agent_name)) {
+      bits.push(`Agent ${detail.agentName || detail.agent_name}`);
+    }
+    if (Array.isArray(detail.skills) && detail.skills.length) {
+      bits.push(`Skill ${detail.skills.slice(0, 3).join('/')}${detail.skills.length > 3 ? '…' : ''}`);
+    } else if (detail.skillInjected === false || detail.skillCount === 0) {
+      bits.push('未注入 Skill');
+    }
+    if (api) {
+      const method = api.method ? `${api.method} ` : '';
+      const label = api.datasourceName || api.virtualTable || api.url || '';
+      if (label) bits.push(`${method}${label}`.trim());
+      if (api.rowCount != null) bits.push(`${api.rowCount} 行`);
+      const req = api.request || api.params;
+      if (req && typeof req === 'object' && req.statisMonth) {
+        bits.push(`月 ${req.statisMonth}`);
+      }
+    } else if (detail.tool) {
+      bits.push(String(detail.tool));
+    }
+    return bits.join(' · ');
+  }
+
+  function renderChatTraceChips(items, emptyText) {
+    const list = Array.isArray(items) ? items : [];
+    if (!list.length) {
+      return `<div class="doc-empty-hint">${escapeHtml(emptyText || '无')}</div>`;
+    }
+    return `<div class="chat-trace-chips">${list.map((item) => {
+      if (typeof item === 'string') {
+        return `<span class="authz-chip chat-trace-chip">${escapeHtml(item)}</span>`;
+      }
+      const ok = item.ok !== false;
+      const title = item.title || item.name || item.label || '-';
+      const meta = item.meta || '';
+      return `<span class="authz-chip chat-trace-chip ${ok ? 'is-ok' : 'is-err'}" title="${escapeHtml(item.hint || meta || title)}">
+        <strong>${escapeHtml(title)}</strong>${meta ? ` <em>${escapeHtml(meta)}</em>` : ''}
+      </span>`;
+    }).join('')}</div>`;
+  }
+
+  function renderChatTraceAgents(agents, fallback) {
+    const list = Array.isArray(agents) && agents.length
+      ? agents
+      : (fallback?.agentName || fallback?.agentId
+        ? [{ name: fallback.agentName || fallback.agentId, role: 'primary', id: fallback.agentId || '' }]
+        : []);
+    return renderChatTraceChips(list.map((a) => ({
+      title: a.name || a.id || 'Agent',
+      meta: a.role && a.role !== 'primary' ? a.role : (a.id || ''),
+      hint: [a.role, a.id, a.name].filter(Boolean).join(' · '),
+      ok: true,
+    })), '本轮未记录 Agent');
+  }
+
+  function renderChatTraceApis(apiCalls) {
+    const list = Array.isArray(apiCalls) ? apiCalls : [];
+    if (!list.length) {
+      return renderChatTraceChips([], '本轮未调用外部接口 / 数据源');
+    }
+    return `<div class="chat-trace-api-list">${list.map((c, i) => {
+      const title = c.datasourceName || c.virtualTable || c.tool || '接口';
+      const method = c.method ? `${c.method} ` : '';
+      const url = c.url || '';
+      const dur = c.durationMs != null ? formatDurationMs(c.durationMs) : '';
+      const rows = c.rowCount != null ? `${c.rowCount} 行` : '';
+      const meta = [method + (url || c.virtualTable || ''), dur, rows].filter(Boolean).join(' · ');
+      const ok = c.ok !== false;
+      const request = c.request || c.params || null;
+      const response = c.response || (c.error ? { error: c.error } : null);
+      return `<div class="chat-trace-api-card ${ok ? 'is-ok' : 'is-err'}">
+        <div class="chat-trace-api-card__head">
+          <strong>#${i + 1} ${escapeHtml(title)}</strong>
+          <span>${escapeHtml(meta)}</span>
+        </div>
+        ${renderTraceIoBlock(request, response, c.error || '')}
+      </div>`;
+    }).join('')}</div>`;
+  }
+
+  function renderChatTraceToolTraces(toolTraces) {
+    const list = Array.isArray(toolTraces) ? toolTraces : [];
+    if (!list.length) return '';
+    return `<div class="chat-trace-tools">
+      ${list.map((t, i) => {
+        const api = t.api && typeof t.api === 'object' ? t.api : null;
+        const ok = t.ok !== false;
+        const request = (api && (api.request || api.params)) || t.arguments || null;
+        const response = (api && api.response) || t.result || (t.error ? { error: t.error } : null);
+        const apiLine = api
+          ? `${api.method || ''} ${api.datasourceName || api.virtualTable || api.url || ''}`.trim()
+            + (api.rowCount != null ? ` · ${api.rowCount} 行` : '')
+          : '';
+        return `<div class="tool-trace ${ok ? 'ok' : 'error'}">
+          <div class="tool-trace__head">#${i + 1} ${escapeHtml(t.tool || 'tool')}${t.agentName ? ` · ${escapeHtml(t.agentName)}` : ''}${t.duration_ms != null ? ` · ${escapeHtml(formatDurationMs(t.duration_ms))}` : ''}</div>
+          ${apiLine ? `<div class="tool-trace__args">${escapeHtml(apiLine)}</div>` : ''}
+          ${renderTraceIoBlock(request, response, t.error || '')}
+        </div>`;
+      }).join('')}
+    </div>`;
+  }
+
+  function renderSeqNode(stage, opts) {
+    const ms = Number(stage?.duration_ms) || 0;
+    const ok = (stage?.status || 'ok') === 'ok';
+    const extra = stageNodeExtra(stage, opts);
+    const ioBlock = renderTraceIoBlock(stageApiRequest(stage), stageApiResponse(stage), stage?.error || '');
+    const ioHtml = ioBlock
+      ? `<details class="chat-trace-seq__io"><summary>入参 / 返参</summary>${ioBlock}</details>`
+      : '';
+    const title = stage?.name || stage?.id || '步骤';
+    return `<div class="chat-trace-seq__node ${ok ? 'is-ok' : 'is-err'}">
+      <div class="chat-trace-seq__node-head">
+        <div class="chat-trace-seq__node-title">${escapeHtml(title)}</div>
+        <div class="chat-trace-seq__node-meta">${escapeHtml(formatDurationMs(ms))}${ok ? '' : ' · 失败'}</div>
+      </div>
+      ${extra ? `<div class="chat-trace-seq__node-extra">${escapeHtml(extra)}</div>` : ''}
+      ${ioHtml}
+    </div>`;
+  }
+
+  function traceLaneTemplate(participants, splitNames) {
+    return participants.map((p) => (
+      splitNames.has(p) ? 'minmax(300px, 2.2fr)' : 'minmax(128px, 1fr)'
+    )).join(' ');
+  }
+
+  function groupTraceRows(stages) {
+    const rows = [];
+    let open = null;
+    const flush = () => {
+      if (!open) return;
+      rows.push(open);
+      open = null;
+    };
+    stages.forEach((stage) => {
+      const participant = stageParticipant(stage);
+      const track = stageInnerTrack(stage);
+      if (!track) {
+        flush();
+        rows.push({ type: 'single', participant, stages: [stage] });
+        return;
+      }
+      if (track === 'model') {
+        flush();
+        open = { type: 'round', participant, model: stage, tools: [] };
+        return;
+      }
+      if (open && open.participant === participant) {
+        open.tools.push(stage);
+        return;
+      }
+      flush();
+      open = { type: 'round', participant, model: null, tools: [stage] };
+    });
+    flush();
+    return rows;
   }
 
   function renderChatTraceFlow(flow, totalMs) {
@@ -6721,47 +7958,96 @@ export function initApp() {
     if (!stages.length) {
       return '<div class="doc-empty-hint">本轮无分段流转记录。</div>';
     }
-    const maxMs = Math.max(...stages.map((s) => Number(s.duration_ms) || 0), 1);
     const participants = [];
     stages.forEach((s) => {
       const p = stageParticipant(s);
       if (!participants.includes(p)) participants.push(p);
     });
-    const header = `
+    const splitNames = new Set();
+    stages.forEach((s) => {
+      if (stageInnerTrack(s)) splitNames.add(stageParticipant(s));
+    });
+    const template = traceLaneTemplate(participants, splitNames);
+    const headerCells = participants.map((p) => {
+      if (!splitNames.has(p)) return `<div class="chat-trace-seq__lane">${escapeHtml(p)}</div>`;
+      return `<div class="chat-trace-seq__lane chat-trace-seq__lane--split">
+        <div class="chat-trace-seq__lane-title">${escapeHtml(p)}</div>
+        <div class="chat-trace-seq__sublanes"><span>模型</span><span>工具</span></div>
+      </div>`;
+    }).join('');
+    const rows = groupTraceRows(stages).map((row) => {
+      const col = participants.indexOf(row.participant);
+      const ids = row.stages
+        ? row.stages.map((s) => s.id || '').join(' ')
+        : [row.model?.id, ...(row.tools || []).map((s) => s.id)].filter(Boolean).join(' ');
+      const firstIdx = stages.indexOf(row.model || row.tools?.[0] || row.stages?.[0]) + 1;
+      const lastStage = row.type === 'round'
+        ? (row.tools.length ? row.tools[row.tools.length - 1] : row.model)
+        : row.stages[row.stages.length - 1];
+      const lastIdx = stages.indexOf(lastStage) + 1;
+      const idxLabel = firstIdx === lastIdx ? String(firstIdx) : `${firstIdx}–${lastIdx}`;
+      const inSplit = splitNames.has(row.participant);
+      const cells = participants.map((p, i) => {
+        if (i !== col) return '<div class="chat-trace-seq__cell"></div>';
+        if (row.type === 'round') {
+          const modelHtml = row.model ? renderSeqNode(row.model, { omitAgent: true }) : '';
+          const toolHtml = row.tools.length
+            ? `<div class="chat-trace-seq__stack">${row.tools.map((s) => renderSeqNode(s, { omitAgent: true })).join('')}</div>`
+            : '';
+          return `<div class="chat-trace-seq__cell chat-trace-seq__cell--active">
+            <div class="chat-trace-seq__split">
+              <div class="chat-trace-seq__sub">${modelHtml}</div>
+              <div class="chat-trace-seq__sub">${toolHtml}</div>
+            </div>
+          </div>`;
+        }
+        const node = renderSeqNode(row.stages[0], { omitAgent: inSplit });
+        if (inSplit) {
+          return `<div class="chat-trace-seq__cell chat-trace-seq__cell--active">
+            <div class="chat-trace-seq__split"><div class="chat-trace-seq__span">${node}</div></div>
+          </div>`;
+        }
+        return `<div class="chat-trace-seq__cell chat-trace-seq__cell--active">${node}</div>`;
+      }).join('');
+      return `<div class="chat-trace-seq__idx" data-stage="${escapeHtml(ids)}">${escapeHtml(idxLabel)}</div>${cells}`;
+    }).join('');
+    return `<div class="chat-trace-seq">
       <div class="chat-trace-seq__meta">
         <span class="authz-chip">总耗时 ${escapeHtml(formatDurationMs(totalMs))}</span>
         <span class="authz-chip">${stages.length} 个节点</span>
       </div>
-      <div class="chat-trace-seq__lanes">
-        ${participants.map((p) => `<div class="chat-trace-seq__lane">${escapeHtml(p)}</div>`).join('')}
-      </div>`;
-    const rows = stages.map((s, idx) => {
-      const p = stageParticipant(s);
-      const col = participants.indexOf(p);
-      const ms = Number(s.duration_ms) || 0;
-      const width = Math.max(8, Math.round((ms / maxMs) * 100));
-      const ok = (s.status || 'ok') === 'ok';
-      const cells = participants.map((_, i) => {
-        if (i !== col) return '<div class="chat-trace-seq__cell"></div>';
-        return `<div class="chat-trace-seq__cell chat-trace-seq__cell--active">
-          <div class="chat-trace-seq__node ${ok ? 'is-ok' : 'is-err'}">
-            <div class="chat-trace-seq__node-title">${escapeHtml(s.name || s.id || `步骤 ${idx + 1}`)}</div>
-            <div class="chat-trace-seq__bar"><span style="width:${width}%"></span></div>
-            <div class="chat-trace-seq__node-meta">${escapeHtml(formatDurationMs(ms))}${ok ? '' : ' · 失败'}</div>
-          </div>
-        </div>`;
-      }).join('');
-      return `<div class="chat-trace-seq__row" data-stage="${escapeHtml(s.id || '')}">
-        <div class="chat-trace-seq__idx">${idx + 1}</div>
-        <div class="chat-trace-seq__grid" style="grid-template-columns:repeat(${participants.length},minmax(0,1fr))">${cells}</div>
-      </div>`;
-    }).join('');
-    return `<div class="chat-trace-seq">${header}${rows}</div>`;
+      <div class="chat-trace-seq__board" style="grid-template-columns:40px ${template}">
+        <div class="chat-trace-seq__corner"></div>
+        ${headerCells}
+        ${rows}
+      </div>
+    </div>`;
+  }
+
+  function openChatTraceDetailModal() {
+    const modal = document.getElementById('chatTraceDetailModal');
+    if (!modal) return;
+    modal.classList.add('open');
+    modal.setAttribute('aria-hidden', 'false');
+    document.body.style.overflow = 'hidden';
+  }
+
+  function closeChatTraceDetailModal() {
+    const modal = document.getElementById('chatTraceDetailModal');
+    if (!modal) return;
+    modal.classList.remove('open');
+    modal.setAttribute('aria-hidden', 'true');
+    document.body.style.overflow = '';
   }
 
   async function loadChatTraceDetail(id) {
     const box = document.getElementById('chatTraceDetail');
     if (!box || !id) return;
+    openChatTraceDetailModal();
+    const title = document.getElementById('chatTraceDetailTitle');
+    const subtitle = document.getElementById('chatTraceDetailSubtitle');
+    if (title) title.textContent = '会话流转详情';
+    if (subtitle) subtitle.textContent = '加载中…';
     box.innerHTML = '<div class="doc-empty-hint">加载详情…</div>';
     try {
       const res = await apiFetch('/api/chat-logs/' + encodeURIComponent(id));
@@ -6770,12 +8056,24 @@ export function initApp() {
         throw new Error(typeof data.detail === 'string' ? data.detail : (data.detail?.message || `加载失败 (${res.status})`));
       }
       const flowHtml = renderChatTraceFlow(data.flow || [], data.totalDurationMs);
+      const agentsHtml = renderChatTraceAgents(data.agents, data);
+      const apisHtml = renderChatTraceApis(data.apiCalls);
+      const toolsHtml = renderChatTraceToolTraces(data.toolTraces);
+      if (title) title.textContent = `会话流转详情 #${data.id}`;
+      if (subtitle) {
+        const agentLabel = (data.agents || []).map((a) => a.name).filter(Boolean).slice(0, 3).join(' / ')
+          || data.agentName
+          || '-';
+        const apiCount = (data.apiCalls || []).length;
+        subtitle.textContent = `${data.status || '-'} · ${data.path || '-'} · ${formatDurationMs(data.totalDurationMs)} · Agent ${agentLabel} · 接口 ${apiCount}`;
+      }
       box.innerHTML = `
         <div class="chat-trace-detail__head">
           <div>
             <strong>#${escapeHtml(String(data.id))}</strong>
             <span class="authz-chip">${escapeHtml(data.status || '')}</span>
             <span class="authz-chip">${escapeHtml(data.path || '')}</span>
+            ${data.agentName ? `<span class="authz-chip">${escapeHtml(data.agentName)}</span>` : ''}
           </div>
           <div class="chat-trace-detail__ids">
             <div>用户：${escapeHtml(data.username || '-')}</div>
@@ -6784,6 +8082,14 @@ export function initApp() {
             <div>模型：${escapeHtml(data.model || '-')}</div>
             <div>时间：${escapeHtml(data.createdAt || '-')}</div>
           </div>
+        </div>
+        <div class="chat-trace-detail__section">
+          <h4>参与 Agent</h4>
+          ${agentsHtml}
+        </div>
+        <div class="chat-trace-detail__section">
+          <h4>调用接口 / 数据源</h4>
+          ${apisHtml}
         </div>
         <div class="chat-trace-detail__io">
           <div>
@@ -6797,9 +8103,11 @@ export function initApp() {
         </div>
         <h4>实际流转（时序定位）</h4>
         ${flowHtml}
+        ${toolsHtml ? `<h4>工具轨迹</h4>${toolsHtml}` : ''}
         ${data.error ? `<div class="chat-trace-error">错误：${escapeHtml(data.error)}</div>` : ''}
       `;
     } catch (error) {
+      if (subtitle) subtitle.textContent = '加载失败';
       box.innerHTML = `<div class="doc-empty-hint">${escapeHtml(error.message || '加载失败')}</div>`;
     }
   }
@@ -6828,7 +8136,15 @@ export function initApp() {
         box.innerHTML = '<div class="doc-empty-hint">暂无会话流转日志。发起对话后将出现在此。</div>';
         return;
       }
-      box.innerHTML = items.map((row) => `
+      box.innerHTML = items.map((row) => {
+        const agents = Array.isArray(row.agents) ? row.agents : [];
+        const apis = Array.isArray(row.apiCalls) ? row.apiCalls : [];
+        const agentNames = agents.map((a) => a.name).filter(Boolean).slice(0, 3);
+        if (!agentNames.length && row.agentName) agentNames.push(row.agentName);
+        const apiNames = apis.map((c) => c.datasourceName || c.virtualTable || c.tool).filter(Boolean).slice(0, 3);
+        const moreAgents = Math.max(0, agents.length - agentNames.length);
+        const moreApis = Math.max(0, apis.length - apiNames.length);
+        return `
         <button type="button" class="authz-perm-row chat-trace-row" data-log-id="${escapeHtml(String(row.id))}">
           <div class="authz-perm-row__body">
             <div class="authz-perm-row__title">
@@ -6841,9 +8157,24 @@ export function initApp() {
               <span class="authz-chip">${escapeHtml(String(row.stageCount || 0))} 步</span>
               <span title="${escapeHtml(row.conversationId || '')}">会话 ${escapeHtml((row.conversationId || '-').slice(0, 18))}</span>
             </div>
+            <div class="chat-trace-row__tags">
+              <span class="chat-trace-row__tag-label">Agent</span>
+              ${agentNames.length
+                ? agentNames.map((n) => `<span class="authz-chip chat-trace-chip">${escapeHtml(n)}</span>`).join('')
+                  + (moreAgents ? `<span class="authz-chip">+${moreAgents}</span>` : '')
+                : '<span class="authz-chip chat-trace-chip is-muted">未记录</span>'}
+            </div>
+            <div class="chat-trace-row__tags">
+              <span class="chat-trace-row__tag-label">接口</span>
+              ${apiNames.length
+                ? apiNames.map((n) => `<span class="authz-chip chat-trace-chip">${escapeHtml(n)}</span>`).join('')
+                  + (moreApis ? `<span class="authz-chip">+${moreApis}</span>` : '')
+                : '<span class="authz-chip chat-trace-chip is-muted">无</span>'}
+            </div>
             <div class="chat-trace-row__preview">${escapeHtml(row.inputPreview || '')}</div>
           </div>
-        </button>`).join('');
+        </button>`;
+      }).join('');
       box.querySelectorAll('.chat-trace-row').forEach((btn) => {
         btn.addEventListener('click', () => {
           box.querySelectorAll('.chat-trace-row').forEach((el) => el.classList.remove('is-active'));
@@ -6864,6 +8195,23 @@ export function initApp() {
     const search = document.getElementById('chatTraceSearch');
     const conv = document.getElementById('chatTraceConversationId');
     const status = document.getElementById('chatTraceStatus');
+    const closeBtn = document.getElementById('closeChatTraceDetail');
+    const detailModal = document.getElementById('chatTraceDetailModal');
+    if (closeBtn && !closeBtn.dataset.bound) {
+      closeBtn.dataset.bound = '1';
+      closeBtn.addEventListener('click', closeChatTraceDetailModal);
+    }
+    if (detailModal && !detailModal.dataset.bound) {
+      detailModal.dataset.bound = '1';
+      detailModal.addEventListener('click', (event) => {
+        if (event.target === detailModal) closeChatTraceDetailModal();
+      });
+      document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && detailModal.classList.contains('open')) {
+          closeChatTraceDetailModal();
+        }
+      });
+    }
     if (refresh && !refresh.dataset.bound) {
       refresh.dataset.bound = '1';
       refresh.addEventListener('click', loadChatTraceList);
@@ -6886,6 +8234,11 @@ export function initApp() {
   sidebarOverlay?.addEventListener('click', closeSidebar);
   sendBtn?.addEventListener('click', sendMessage);
   queryInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && isConversationPending(currentConversationId)) {
+      e.preventDefault();
+      abortChat(currentConversationId);
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       sendMessage();
@@ -6957,6 +8310,17 @@ export function initApp() {
   document.getElementById('saveToolSettingsBtn')?.addEventListener('click', saveToolSettingsFromForm);
   document.getElementById('saveSandboxSettingsBtn')?.addEventListener('click', saveSandboxSettingsFromForm);
   document.getElementById('testSandboxBtn')?.addEventListener('click', testSandboxSettings);
+  document.getElementById('addSandboxLibBtn')?.addEventListener('click', addSandboxLibraryFromForm);
+  document.getElementById('sandboxLibraryList')?.addEventListener('click', (event) => {
+    const button = event.target.closest('.sandbox-lib-remove');
+    if (!button || !(typeof isPlatformAdmin === 'function' && isPlatformAdmin())) return;
+    const packageName = button.dataset.package || '';
+    sandboxSettings = {
+      ...sandboxSettings,
+      libraries: normalizeSandboxLibraries(sandboxSettings.libraries).filter((item) => item.package !== packageName),
+    };
+    renderSandboxLibraries();
+  });
   document.getElementById('toolResetBtn')?.addEventListener('click', resetToolSettings);
   document.getElementById('toolEnableAllBtn')?.addEventListener('click', () => {
     setBuiltinToolsEnabled(() => true, true);
@@ -7024,12 +8388,39 @@ export function initApp() {
     document.getElementById(id)?.addEventListener('input', invalidateMcpVerification);
   });
 
-  document.getElementById('mcpList')?.addEventListener('click', (event) => {
+  document.getElementById('mcpList')?.addEventListener('click', async (event) => {
     const button = event.target.closest('[data-mcp-action]');
     if (!button) return;
     const item = mcpConfigs.find((entry) => entry.id === button.dataset.id);
     if (!item) return;
-    if (button.dataset.mcpAction === 'toggle') item.enabled = item.enabled === false;
+    if (button.dataset.mcpAction === 'toggle') {
+      item.enabled = item.enabled === false;
+      persistMcpData();
+      initMcpPanel();
+      initOverview();
+      showAppToast(item.enabled === false ? '已下线（仅本人不可用）' : '已上线（仅本人可用）', 'ok');
+      return;
+    }
+    if (button.dataset.mcpAction === 'publish') {
+      try {
+        button.disabled = true;
+        await publishToMarket({
+          resourceType: 'mcp',
+          sourceId: item.id,
+          name: item.name,
+          description: item.description || '',
+          payload: { mcpJson: item.mcpJson || {}, description: item.description || '' },
+          tags: normalizeDataTags(item.tags),
+        });
+        renderMcpList();
+        showAppToast('已提交发布，等待管理员审批', 'ok');
+      } catch (error) {
+        showAppToast('发布失败：' + (error.message || error), 'error');
+      } finally {
+        button.disabled = false;
+      }
+      return;
+    }
     if (button.dataset.mcpAction === 'edit') {
       openMcpModal(item);
       return;
@@ -7043,7 +8434,20 @@ export function initApp() {
     initOverview();
   });
 
-  document.getElementById('mcpMarketGrid')?.addEventListener('click', (event) => {
+  document.getElementById('mcpMarketGrid')?.addEventListener('click', async (event) => {
+    const sharedInstall = event.target.closest('.btn-install-shared-mcp');
+    if (sharedInstall && !sharedInstall.disabled) {
+      try {
+        sharedInstall.disabled = true;
+        const result = await installFromMarket(sharedInstall.dataset.listingId);
+        showAppToast(result.message || 'MCP 已安装', 'ok');
+        initMcpPanel();
+      } catch (error) {
+        sharedInstall.disabled = false;
+        showAppToast('安装失败：' + (error.message || error), 'error');
+      }
+      return;
+    }
     const install = event.target.closest('.btn-install-mcp');
     if (install && !install.disabled) {
       const card = install.closest('.mcp-market-card');
@@ -7096,6 +8500,9 @@ export function initApp() {
   document.getElementById('closeAddSkill')?.addEventListener('click', closeSkillModal);
   document.getElementById('cancelAddSkill')?.addEventListener('click', closeSkillModal);
   document.getElementById('saveSkillBtn')?.addEventListener('click', saveSkillFromModal);
+  document.getElementById('optimizeSkillPromptBtn')?.addEventListener('click', () => {
+    void optimizeSkillPromptFromModal();
+  });
 
   document.getElementById('addAgentBtn')?.addEventListener('click', () => openAgentModal());
   document.getElementById('closeAddAgent')?.addEventListener('click', closeAgentModal);
@@ -7115,6 +8522,13 @@ export function initApp() {
     () => dsDraftTags,
     (tags) => { dsDraftTags = tags; },
   );
+  paintMcpTags = bindDataTagEditor(
+    'mcpTagChips',
+    'mcpTagInput',
+    'mcpTagSuggest',
+    () => mcpDraftTags,
+    (tags) => { mcpDraftTags = tags; },
+  );
   paintAgentTags();
   paintDsTags();
   document.getElementById('addAgentModal')?.addEventListener('click', (event) => {
@@ -7125,7 +8539,7 @@ export function initApp() {
   });
   document.getElementById('agentSearchInput')?.addEventListener('input', renderAgentList);
   document.getElementById('agentTagFilter')?.addEventListener('change', renderAgentList);
-  document.getElementById('agentList')?.addEventListener('click', (event) => {
+  document.getElementById('agentList')?.addEventListener('click', async (event) => {
     const button = event.target.closest('[data-agent-action]');
     if (!button) return;
     const item = agentConfigs.find((entry) => entry.id === button.dataset.id);
@@ -7133,7 +8547,41 @@ export function initApp() {
     const action = button.dataset.agentAction;
     if (action === 'toggle') {
       item.enabled = item.enabled === false;
-      if (item.enabled !== false) activeAgentId = item.id;
+      persistAgentData();
+      initAgentPanel();
+      updateChatAgentOptions();
+      updateCurrentModelLabel();
+      showAppToast(item.enabled === false ? '已下线（仅本人不可用）' : '已上线（仅本人可用）', 'ok');
+      return;
+    }
+    if (action === 'publish') {
+      try {
+        button.disabled = true;
+        await publishToMarket({
+          resourceType: 'agent',
+          sourceId: item.id,
+          name: item.name,
+          description: item.description || '',
+          payload: {
+            description: item.description || '',
+            tags: normalizeDataTags(item.tags),
+            skillIds: item.skillIds || [],
+            knowledgeBaseIds: item.knowledgeBaseIds || [],
+            dataSourceIds: item.dataSourceIds || [],
+            mcpIds: item.mcpServerIds || item.mcpIds || [],
+            modelId: item.modelId || '',
+            toolConfig: item.toolPolicy || item.toolConfig || {},
+          },
+          tags: normalizeDataTags(item.tags),
+        });
+        renderAgentList();
+        showAppToast('已提交发布，等待管理员审批', 'ok');
+      } catch (error) {
+        showAppToast('发布失败：' + (error.message || error), 'error');
+      } finally {
+        button.disabled = false;
+      }
+      return;
     }
     if (action === 'edit') {
       openAgentModal(item);
@@ -7156,12 +8604,43 @@ export function initApp() {
     radio.addEventListener('change', updateSkillStatusOptions);
   });
 
-  document.getElementById('skillList')?.addEventListener('click', (event) => {
+  document.getElementById('skillList')?.addEventListener('click', async (event) => {
     const button = event.target.closest('[data-skill-action]');
     if (!button) return;
     const item = skillConfigs.find((entry) => entry.id === button.dataset.id);
     if (!item) return;
-    if (button.dataset.skillAction === 'toggle') item.enabled = item.enabled === false;
+    if (button.dataset.skillAction === 'toggle') {
+      item.enabled = item.enabled === false;
+      persistSkillData();
+      initSkillPanel();
+      initOverview();
+      showAppToast(item.enabled === false ? '已下线（仅本人不可用）' : '已上线（仅本人可用）', 'ok');
+      return;
+    }
+    if (button.dataset.skillAction === 'publish') {
+      try {
+        button.disabled = true;
+        await publishToMarket({
+          resourceType: 'skill',
+          sourceId: item.id,
+          name: item.name,
+          description: item.description || '',
+          payload: {
+            prompt: item.prompt || '',
+            description: item.description || '',
+            name: item.name,
+          },
+          tags: normalizeDataTags(item.tags),
+        });
+        renderSkillList();
+        showAppToast('已提交发布，等待管理员审批', 'ok');
+      } catch (error) {
+        showAppToast('发布失败：' + (error.message || error), 'error');
+      } finally {
+        button.disabled = false;
+      }
+      return;
+    }
     if (button.dataset.skillAction === 'edit') {
       openSkillModal(item);
       return;
@@ -7175,7 +8654,20 @@ export function initApp() {
     initOverview();
   });
 
-  document.getElementById('panel-skill')?.addEventListener('click', (event) => {
+  document.getElementById('panel-skill')?.addEventListener('click', async (event) => {
+    const sharedInstall = event.target.closest('.btn-install-shared-skill');
+    if (sharedInstall && !sharedInstall.disabled) {
+      try {
+        sharedInstall.disabled = true;
+        const result = await installFromMarket(sharedInstall.dataset.listingId);
+        showAppToast(result.message || 'Skill 已安装', 'ok');
+        initSkillPanel();
+      } catch (error) {
+        sharedInstall.disabled = false;
+        showAppToast('安装失败：' + (error.message || error), 'error');
+      }
+      return;
+    }
     const install = event.target.closest('.btn-install-skill');
     if (install && !install.disabled) {
       const card = install.closest('.skill-market-card');
@@ -7374,6 +8866,14 @@ export function initApp() {
     applyDsCatalogDefaults(e.target.value, { fillUrl: true, resetSchema: e.target.value !== 'custom' });
   });
 
+  document.getElementById('dsDocPickBtn')?.addEventListener('click', () => {
+    document.getElementById('dsDocFile')?.click();
+  });
+  document.getElementById('dsDocFile')?.addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) importDsApiDoc(file);
+  });
+
   function collectDsPayload() {
     const type = document.getElementById('dsType')?.value;
     const name = document.getElementById('dsName')?.value.trim();
@@ -7383,7 +8883,14 @@ export function initApp() {
       const token = document.getElementById('dsToken')?.value || '';
       const extra = {
         catalog: catalogId,
-        method: 'POST',
+        method: String(dsSchemaDraft.method || 'POST').toUpperCase() || 'POST',
+        content_type: 'application/json',
+        description: dsSchemaDraft.description || '',
+        virtual_table: dsSchemaDraft.virtual_table || '',
+        default_page_size: Number(dsSchemaDraft.default_page_size || 10) || 10,
+        token_in: dsSchemaDraft.token_in || 'body',
+        token_field: dsSchemaDraft.token_field || 'token',
+        result_codes: dsSchemaDraft.result_codes || {},
         defaults: {
           queryType: document.getElementById('dsQueryType')?.value || 'page',
           source: document.getElementById('dsApiSource')?.value.trim() || '',
@@ -7486,22 +8993,37 @@ export function initApp() {
     if (btn) { btn.disabled = true; btn.textContent = '保存中...'; }
     try {
       const isEdit = Boolean(editingDsId);
+      let saved;
       if (isEdit) {
-        await datasourceApi('/' + editingDsId, {
+        saved = await datasourceApi('/' + editingDsId, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
       } else {
-        await datasourceApi('', {
+        saved = await datasourceApi('', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
       }
+      const savedId = saved?.id;
       closeAddDs();
       rememberDataTags(payload.tags);
+      // 清除筛选，避免标签/类型过滤把新增项挡住（刷新后筛选重置才会看到）
+      resetDsListFilters();
+      if (saved) upsertDataSourceLocal(saved);
+      // 确保仍停留在数据接入面板（不走 switchToPanel，避免重复异步加载竞态）
+      document.querySelectorAll('.modal-panel').forEach((panel) => {
+        const id = panel.id.replace('panel-', '');
+        panel.classList.toggle('active', id === 'datasource');
+      });
+      settingsModal?.querySelectorAll('.modal-nav-item').forEach((item) => {
+        item.classList.toggle('active', item.dataset.panel === 'datasource');
+      });
+      if (modalTitleEl) modalTitleEl.textContent = NAV_TITLES.datasource || '数据接入';
       await loadDataSourcesFromApi();
+      renderDataSourceList({ highlightId: savedId });
       showAppToast(isEdit ? '数据源已更新' : '数据源已保存', 'ok');
     } catch (error) {
       showAddDsTest('error', '保存失败：' + (error.message || error));
@@ -7580,6 +9102,45 @@ export function initApp() {
     if (!btn) return;
     const id = btn.dataset.id;
     const action = btn.dataset.dsAction;
+    if (action === 'toggle-online') {
+      const next = !isDatasourceOnline(id);
+      setDatasourceOnline(id, next);
+      renderDataSourceList();
+      showAppToast(next ? '数据源已上线（仅本人可用）' : '数据源已下线', 'ok');
+      return;
+    }
+    if (action === 'publish') {
+      const ds = dataSources.find((d) => String(d.id) === String(id));
+      if (!ds) return;
+      try {
+        btn.disabled = true;
+        await publishToMarket({
+          resourceType: 'datasource',
+          sourceId: String(ds.id),
+          name: ds.name,
+          description: ds.host || '',
+          payload: {
+            name: ds.name,
+            type: ds.type,
+            host: ds.host,
+            port: ds.port,
+            database: ds.database,
+            username: ds.username,
+            extra: ds.extra,
+            query_only: isDsQueryOnly(ds),
+            tags: dsTagsOf(ds),
+          },
+          tags: dsTagsOf(ds),
+        });
+        renderDataSourceList();
+        showAppToast('已提交发布，等待管理员审批', 'ok');
+      } catch (error) {
+        showAppToast('发布失败：' + (error.message || error), 'error');
+      } finally {
+        btn.disabled = false;
+      }
+      return;
+    }
     if (action === 'edit') {
       const ds = dataSources.find((d) => String(d.id) === String(id));
       openEditDs(ds);
@@ -7678,6 +9239,7 @@ export function initApp() {
       if (key === 'dp' && tab === 'logs') loadPipelineRuns();
       if (key === 'dp' && tab === 'tasks') loadPipelines();
       if (key === 'perm' && tab === 'approval') loadApprovalList();
+      if (key === 'perm' && tab === 'market') loadMarketApprovalList();
       if (key === 'perm' && tab === 'users') initUsersPanel();
       if (key === 'perm' && tab === 'audit') renderApprovalAuditList();
     });
@@ -8148,6 +9710,15 @@ export function initApp() {
     if (document.getElementById('panel-permission')?.classList.contains('active')) {
       initPermissionPanel();
     }
+    if (document.getElementById('panel-gateway-usage')?.classList.contains('active')) {
+      initGatewayUsagePanel();
+    }
+    if (document.getElementById('panel-chat-trace')?.classList.contains('active')) {
+      initChatTracePanel();
+    }
+    if (document.getElementById('panel-gateway')?.classList.contains('active')) {
+      initGatewayAdminPanel();
+    }
     loadKnowledgeBases();
     loadDataSourcesFromApi();
   }
@@ -8495,6 +10066,85 @@ export function initApp() {
               <button class="approval-action-btn view" type="button" data-approval-action="view" data-id="${p.id}">查看</button>
               ${canAct ? `<button class="approval-action-btn approve" type="button" data-approval-action="approve" data-id="${p.id}">批准</button>` : ''}
               ${canAct ? `<button class="approval-action-btn reject" type="button" data-approval-action="reject" data-id="${p.id}">驳回</button>` : ''}
+            </div>
+          </article>`;
+      }).join('');
+    } catch (error) {
+      list.innerHTML = `<div class="perm-empty"><h4>加载失败</h4><p class="error-text">${escapeHtml(error.message || error)}</p></div>`;
+    }
+  }
+
+  async function loadMarketApprovalList() {
+    const list = document.getElementById('marketApprovalList');
+    const countEl = document.getElementById('marketPendingCount');
+    const hint = document.getElementById('marketApprovalAdminHint');
+    if (!list) return;
+    syncPlatformRoleUi();
+    const admin = isPlatformAdmin();
+    if (hint) {
+      hint.textContent = admin
+        ? '管理员可批准 / 驳回 / 市场下线；卡片展示资源类型与业务标签。'
+        : '当前为普通用户，仅可查看本人提交；批准 / 驳回需管理员账号。';
+    }
+    const typeFilter = document.getElementById('marketApprovalTypeFilter')?.value || '';
+    const statusFilter = document.getElementById('marketApprovalStatusFilter')?.value;
+    try {
+      const params = new URLSearchParams();
+      if (typeFilter) params.set('type', typeFilter);
+      if (statusFilter) params.set('status', statusFilter);
+      if (!admin) params.set('mine', '1');
+      const qs = params.toString() ? ('?' + params.toString()) : '';
+      const rows = await marketApi('/listings' + qs);
+      const pending = await marketApi(admin ? '/pending' : '/listings?mine=1&status=pending_approval');
+      const pendingCount = Array.isArray(pending) ? pending.length : 0;
+      if (countEl) {
+        countEl.textContent = String(pendingCount);
+        countEl.dataset.count = String(pendingCount);
+      }
+      if (!Array.isArray(rows) || !rows.length) {
+        list.innerHTML = `
+          <div class="perm-empty">
+            <h4>暂无市场审批项</h4>
+            <p>在 Skill / MCP / Agent / 数据源中点击「发布」后会出现在此。</p>
+          </div>`;
+        return;
+      }
+      list.innerHTML = rows.map((item) => {
+        const typeLabel = MARKET_TYPE_LABELS[item.resource_type] || item.resource_type;
+        const st = item.publish_status || '';
+        const stClass = st === 'pending_approval' ? 'pending' : (st === 'approved' ? 'active' : (st === 'rejected' ? 'rejected' : 'draft'));
+        const stLabel = ({
+          pending_approval: '待审批',
+          approved: '已上市场',
+          rejected: '已驳回',
+          market_offline: '市场下线',
+        })[st] || st;
+        const tags = (item.tags || []).map((tag) => `<span class="data-tag">${escapeHtml(tag)}</span>`).join('');
+        const canApprove = admin && (st === 'pending_approval' || st === 'rejected' || st === 'market_offline');
+        const canReject = admin && (st === 'pending_approval' || st === 'approved');
+        const canOffline = admin && st === 'approved';
+        const canOnline = admin && st === 'market_offline';
+        return `
+          <article class="approval-card is-${stClass}">
+            <div class="approval-card-main">
+              <div class="approval-card-title">
+                <strong>${escapeHtml(item.name)}</strong>
+                <span class="approval-status ${stClass}">${stLabel}</span>
+                <span class="market-type-tag market-type-${escapeHtml(item.resource_type)}">${escapeHtml(typeLabel)}</span>
+              </div>
+              <p>${escapeHtml(item.description || '无说明')}</p>
+              <div class="approval-card-chips">
+                <span class="approval-chip">提交人 ${escapeHtml(item.owner_username || '-')}</span>
+                <span class="approval-chip">v${escapeHtml(item.version || '1.0')}</span>
+                <span class="approval-chip">源 ${escapeHtml(item.source_id || '-')}</span>
+              </div>
+              <div class="ds-tag-row" style="margin-top:8px">${tags || '<span class="approval-chip">无业务标签</span>'}</div>
+            </div>
+            <div class="approval-card-actions">
+              ${canApprove ? `<button class="approval-action-btn approve" type="button" data-market-approve="approve" data-id="${item.id}">批准</button>` : ''}
+              ${canReject ? `<button class="approval-action-btn reject" type="button" data-market-approve="reject" data-id="${item.id}">驳回</button>` : ''}
+              ${canOffline ? `<button class="approval-action-btn" type="button" data-market-approve="offline" data-id="${item.id}">市场下线</button>` : ''}
+              ${canOnline ? `<button class="approval-action-btn approve" type="button" data-market-approve="online" data-id="${item.id}">市场再上线</button>` : ''}
             </div>
           </article>`;
       }).join('');
@@ -9370,6 +11020,7 @@ export function initApp() {
     syncPlatformRoleUi();
     const activeTab = document.querySelector('#panel-permission .perm-tab.active')?.dataset.permTab || 'approval';
     if (activeTab === 'approval') loadApprovalList();
+    if (activeTab === 'market') loadMarketApprovalList();
     if (activeTab === 'users') initUsersPanel();
     if (activeTab === 'audit') renderApprovalAuditList();
   }
@@ -10008,6 +11659,58 @@ export function initApp() {
   });
   document.getElementById('refreshApprovalBtn')?.addEventListener('click', loadApprovalList);
   document.getElementById('approvalStatusFilter')?.addEventListener('change', loadApprovalList);
+  document.getElementById('refreshMarketApprovalBtn')?.addEventListener('click', loadMarketApprovalList);
+  document.getElementById('marketApprovalTypeFilter')?.addEventListener('change', loadMarketApprovalList);
+  document.getElementById('marketApprovalStatusFilter')?.addEventListener('change', loadMarketApprovalList);
+  document.getElementById('marketApprovalList')?.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-market-approve]');
+    if (!btn) return;
+    const id = btn.dataset.id;
+    const action = btn.dataset.marketApprove;
+    try {
+      btn.disabled = true;
+      if (action === 'approve') await marketApi('/' + id + '/approve', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      else if (action === 'reject') {
+        const note = prompt('驳回原因（可选）') || '';
+        await marketApi('/' + id + '/reject', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ note }) });
+      } else if (action === 'offline') await marketApi('/' + id + '/offline', { method: 'POST' });
+      else if (action === 'online') await marketApi('/' + id + '/online', { method: 'POST' });
+      showAppToast('操作成功', 'ok');
+      await loadMarketApprovalList();
+      refreshSharedMarketCatalog().catch(() => {});
+    } catch (error) {
+      showAppToast(error.message || '操作失败', 'error');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  document.getElementById('agentMarketGrid')?.addEventListener('click', async (event) => {
+    const btn = event.target.closest('.btn-install-shared-agent');
+    if (!btn || btn.disabled) return;
+    try {
+      btn.disabled = true;
+      const result = await installFromMarket(btn.dataset.listingId);
+      showAppToast(result.message || 'Agent 已安装', 'ok');
+      initAgentPanel();
+    } catch (error) {
+      btn.disabled = false;
+      showAppToast('安装失败：' + (error.message || error), 'error');
+    }
+  });
+  document.getElementById('datasourceMarketGrid')?.addEventListener('click', async (event) => {
+    const btn = event.target.closest('.btn-install-shared-skill, .btn-install-shared-datasource');
+    if (!btn || btn.disabled) return;
+    try {
+      btn.disabled = true;
+      const result = await installFromMarket(btn.dataset.listingId);
+      showAppToast(result.message || '数据源已安装', 'ok');
+      renderDatasourceMarket();
+      await loadDataSourcesFromApi();
+    } catch (error) {
+      btn.disabled = false;
+      showAppToast('安装失败：' + (error.message || error), 'error');
+    }
+  });
   document.getElementById('auditSearchInput')?.addEventListener('input', debounce(renderApprovalAuditList, 180));
   document.getElementById('exportAuditBtn')?.addEventListener('click', () => {
     let rows = [];

@@ -25,6 +25,8 @@ export async function prefetchPanel(panelId) {
 }
 
 export async function activatePanel(panelId, api = window.__AI_PLATFORM__) {
+  const disabled = new Set(['api', 'dataprocess', 'dataoutput', 'permission', 'users']);
+  if (disabled.has(panelId)) return;
   await prefetchPanel(panelId);
   if (!api) return;
   switch (panelId) {

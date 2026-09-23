@@ -21,7 +21,7 @@ ALL_QUERY_CAP = 50000
 MAX_PAGE_WALKS = 5000
 
 COST_PRODUCT_RESPONSE_FIELDS: list[dict[str, str]] = [
-    {"name": "statisMonth", "type": "string", "comment": "账单月份"},
+    {"name": "statisMonth", "type": "string", "comment": "账单月份（可逗号多月）"},
     {"name": "source", "type": "string", "comment": "环境:1—正式环境,2—预发环境"},
     {"name": "apiType", "type": "string", "comment": "Api类型:dac_ice,dac_api"},
     {"name": "compCode", "type": "string", "comment": "供应商代码"},
@@ -103,7 +103,10 @@ API_CATALOGS: dict[str, dict[str, Any]] = {
                 "name": "statisMonth",
                 "type": "string",
                 "required": True,
-                "comment": "账单月份，按月填写：202202",
+                "comment": (
+                    "账单月份 YYYYMM；支持多月一次查询，英文逗号分隔，"
+                    "如 202601,202602,202603（上游按 IN 解析）"
+                ),
             },
             {
                 "name": "compCode",
@@ -299,6 +302,80 @@ def current_statis_month() -> str:
     return datetime.now().strftime("%Y%m")
 
 
+def expand_statis_month_range(start_yyyymm: str, end_yyyymm: str) -> list[str]:
+    """Inclusive YYYYMM range -> list."""
+    start = str(start_yyyymm or "").strip()
+    end = str(end_yyyymm or "").strip()
+    if len(start) != 6 or len(end) != 6 or not start.isdigit() or not end.isdigit():
+        raise ValueError("statisMonth 区间须为 YYYYMM~YYYYMM")
+    y, m = int(start[:4]), int(start[4:])
+    ey, em = int(end[:4]), int(end[4:])
+    if not (1 <= m <= 12 and 1 <= em <= 12):
+        raise ValueError("statisMonth 月份无效")
+    if (y, m) > (ey, em):
+        y, m, ey, em = ey, em, y, m
+    out: list[str] = []
+    while (y, m) <= (ey, em):
+        out.append(f"{y:04d}{m:02d}")
+        m += 1
+        if m > 12:
+            m = 1
+            y += 1
+        if len(out) > 120:
+            break
+    return out
+
+
+def normalize_statis_month_value(raw: Any) -> str:
+    """Normalize to YYYYMM or comma-separated multi-month (upstream IN).
+
+    Accepts:
+    - 202601
+    - 202601,202602,202603 / 中文逗号、顿号、空白分隔
+    - 202601~202609 / 202601-202609
+    - ["202601", "202602"]
+    """
+    if raw is None:
+        return ""
+    if isinstance(raw, (list, tuple)):
+        months: list[str] = []
+        seen: set[str] = set()
+        for item in raw:
+            part = normalize_statis_month_value(item)
+            for month in part.split(","):
+                if month and month not in seen:
+                    seen.add(month)
+                    months.append(month)
+        return ",".join(months)
+
+    text = str(raw).strip()
+    if not text:
+        return ""
+
+    for sep in ("~", "～", "—", "–"):
+        if sep in text:
+            left, right = text.split(sep, 1)
+            return ",".join(expand_statis_month_range(left.strip(), right.strip()))
+    # 202601-202609 (avoid treating single YYYYMM as range)
+    if "-" in text:
+        m = re.fullmatch(r"(\d{6})\s*-\s*(\d{6})", text)
+        if m:
+            return ",".join(expand_statis_month_range(m.group(1), m.group(2)))
+
+    parts = [p.strip() for p in re.split(r"[,，、\s]+", text) if p.strip()]
+    months = []
+    seen = set()
+    for part in parts:
+        if not re.fullmatch(r"\d{6}", part):
+            raise ValueError(
+                f"statisMonth 格式无效：{part}（单月 YYYYMM，或多月逗号分隔，或 YYYYMM~YYYYMM）"
+            )
+        if part not in seen:
+            seen.add(part)
+            months.append(part)
+    return ",".join(months)
+
+
 def _json_safe(value: Any) -> Any:
     if hasattr(value, "isoformat"):
         return value.isoformat()
@@ -321,7 +398,7 @@ def extract_rows(payload: Any) -> list[dict[str, Any]]:
     meta_keys = {
         "total", "totalCount", "total_count", "count", "rowCount",
         "page", "pageSize", "currentPage", "code", "msg", "message",
-        "success", "ok", "status",
+        "success", "ok", "status", "codeRecords", "records",
     }
     list_keys = (
         "data", "rows", "list", "records", "result", "content", "items",
@@ -335,6 +412,12 @@ def extract_rows(payload: Any) -> list[dict[str, Any]]:
             nested = extract_rows(value)
             if nested:
                 return nested
+            # Nested page object with an empty records/list means "no business rows",
+            # not "the page wrapper itself is one row".
+            for nested_key in list_keys:
+                nested_val = value.get(nested_key)
+                if isinstance(nested_val, list):
+                    return []
             if any(item not in meta_keys for item in value.keys()):
                 return [value]
     return []
@@ -430,6 +513,11 @@ def _apply_defaults(catalog: dict[str, Any], params: dict[str, Any]) -> dict[str
     if isinstance(defaults, dict):
         merged.update(_coerce_params(catalog, defaults))
     merged.update(_coerce_params(catalog, params or {}))
+    if merged.get("statisMonth") not in (None, ""):
+        try:
+            merged["statisMonth"] = normalize_statis_month_value(merged.get("statisMonth"))
+        except ValueError:
+            pass
     query_type = str(merged.get("queryType") or "page").strip() or "page"
     merged["queryType"] = query_type
     if query_type != "all":
@@ -445,6 +533,23 @@ def configured_query_type(ds: DataSource) -> str:
     return value if value in {"all", "page"} else ""
 
 
+def _clamp_page_size(catalog: dict[str, Any], value: Any, *, fallback: int = 10) -> int:
+    """Upstream APIs often reject pageSize > 50; keep agent calls within safe bounds."""
+    hard_cap = 50
+    try:
+        default = int(catalog.get("default_page_size") or fallback or 10)
+    except (TypeError, ValueError):
+        default = int(fallback or 10)
+    default = max(1, min(default, hard_cap))
+    try:
+        size = int(value)
+    except (TypeError, ValueError):
+        size = default
+    if size <= 0:
+        size = default
+    return max(1, min(size, hard_cap))
+
+
 def prepare_agent_api_query(
     ds: DataSource,
     params: dict[str, Any] | None = None,
@@ -456,6 +561,8 @@ def prepare_agent_api_query(
     """
     catalog = resolve_catalog(ds)
     merged = dict(params or {})
+    if merged.get("statisMonth") not in (None, ""):
+        merged["statisMonth"] = normalize_statis_month_value(merged.get("statisMonth"))
     mode = configured_query_type(ds)
     if mode == "all":
         merged["queryType"] = "all"
@@ -465,8 +572,18 @@ def prepare_agent_api_query(
     if mode == "page":
         merged["queryType"] = "page"
         merged["currentPage"] = 1
-        merged.setdefault("pageSize", catalog.get("default_page_size") or 10)
+        merged["pageSize"] = _clamp_page_size(
+            catalog,
+            merged.get("pageSize", catalog.get("default_page_size") or 10),
+            fallback=int(catalog.get("default_page_size") or 10),
+        )
         return merged, ALL_QUERY_CAP, ALL_QUERY_TIMEOUT
+    if "pageSize" in merged:
+        merged["pageSize"] = _clamp_page_size(
+            catalog,
+            merged.get("pageSize"),
+            fallback=int(catalog.get("default_page_size") or 10),
+        )
     return merged, DEFAULT_MAX_ROWS, DEFAULT_TIMEOUT
 
 
@@ -554,6 +671,62 @@ def _columns_from_rows(rows: list[dict[str, Any]], catalog: dict[str, Any]) -> l
     return columns
 
 
+# Response-side month field aliases (NOT request param names).
+# Request uses statisMonth; some APIs return statis_month, others return statisMonth.
+_RESPONSE_MONTH_KEYS = ("statis_month", "statisMonth")
+
+
+def _response_month_value(row: dict[str, Any]) -> str:
+    """Read billing month from a response row only (never from request params)."""
+    for key in _RESPONSE_MONTH_KEYS:
+        if key not in row:
+            continue
+        text = str(row.get(key) or "").strip()
+        if re.fullmatch(r"\d{6}", text):
+            return text
+    return ""
+
+
+def _row_cost_aggregates(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Server-side cost totals from response rows (response field names only)."""
+    cost_sum = 0.0
+    by_month: dict[str, float] = {}
+    costed = 0
+    month_key_used = ""
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw = row.get("cost")
+        if raw in (None, ""):
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        cost_sum += value
+        costed += 1
+        month = _response_month_value(row)
+        if not month:
+            continue
+        if not month_key_used:
+            for key in _RESPONSE_MONTH_KEYS:
+                if key in row and re.fullmatch(r"\d{6}", str(row.get(key) or "").strip()):
+                    month_key_used = key
+                    break
+        by_month[month] = by_month.get(month, 0.0) + value
+    return {
+        "cost_sum": round(cost_sum, 6),
+        "cost_row_count": costed,
+        "cost_by_statis_month": {k: round(v, 6) for k, v in sorted(by_month.items())},
+        "month_field": month_key_used or None,
+        "note": (
+            "按月合计只读响应字段（如 statis_month），不用请求入参名 statisMonth。"
+            "作答请用 aggregates.cost_sum / cost_by_statis_month，禁止用样例 rows 手工加总。"
+        ),
+    }
+
+
+
 def invoke_api(
     ds: DataSource,
     params: dict[str, Any] | None = None,
@@ -566,14 +739,35 @@ def invoke_api(
 
     When queryType=page and paginate_all=True (default), walk currentPage=1..N
     until empty/short page, total reached, or ALL_QUERY_CAP.
+    Multi-month statisMonth is passed through as-is (comma / range normalized);
+    do not split into per-month calls — honor datasource all/page config.
     Connection tests should pass paginate_all=False.
     """
+    catalog = resolve_catalog(ds)
+    body = _apply_defaults(catalog, params or {})
+    return _invoke_api_once(
+        ds,
+        body,
+        max_rows=max_rows,
+        timeout=timeout,
+        paginate_all=paginate_all,
+    )
+
+
+def _invoke_api_once(
+    ds: DataSource,
+    body: dict[str, Any],
+    *,
+    max_rows: int = DEFAULT_MAX_ROWS,
+    timeout: float = DEFAULT_TIMEOUT,
+    paginate_all: bool = True,
+) -> dict[str, Any]:
+    """Single-shot or paged invoke for one request body (typically one month)."""
     catalog = resolve_catalog(ds)
     url = normalize_api_url(ds.host or catalog.get("default_url") or "")
     token = _plain_token(ds)
     if not token:
         raise ValueError("请配置应用 token")
-    body = _apply_defaults(catalog, params or {})
     _validate_required(catalog, body)
     method = str(catalog.get("method") or "POST").upper()
     headers = _request_headers(catalog, token)
@@ -605,17 +799,20 @@ def invoke_api(
             "columns": _columns_from_rows(clipped, catalog),
             "rows": clipped,
             "row_count": len(clipped),
+            "aggregates": _row_cost_aggregates(clipped),
             "total": total,
-            "truncated": truncated or (total > len(clipped)),
+            "truncated": truncated or (total is not None and int(total) > len(clipped)),
             "pages_fetched": 1,
             "raw_preview": _preview_payload(payload),
         }
 
-    try:
-        page_size = int(body.get("pageSize") or catalog.get("default_page_size") or 10)
-    except (TypeError, ValueError):
-        page_size = 10
-    page_size = max(1, min(page_size, ALL_QUERY_CAP))
+    page_size = _clamp_page_size(
+        catalog,
+        body.get("pageSize") or catalog.get("default_page_size") or 10,
+        fallback=int(catalog.get("default_page_size") or 10),
+    )
+    body = dict(body)
+    body["pageSize"] = page_size
 
     try:
         start_page = int(body.get("currentPage") or 1)
@@ -664,9 +861,7 @@ def invoke_api(
     clipped = all_rows[:cap]
     reported_total = int(total) if total is not None else len(clipped)
     truncated = len(all_rows) > cap or reported_total > len(clipped)
-    public_params = {
-        k: v for k, v in body.items() if k != token_field
-    }
+    public_params = {k: v for k, v in body.items() if k != token_field}
     public_params["queryType"] = "page"
     public_params["currentPage"] = start_page
     public_params["pageSize"] = page_size
@@ -683,11 +878,13 @@ def invoke_api(
         "columns": _columns_from_rows(clipped, catalog),
         "rows": clipped,
         "row_count": len(clipped),
+        "aggregates": _row_cost_aggregates(clipped),
         "total": reported_total,
         "truncated": truncated,
         "pages_fetched": pages_fetched,
         "raw_preview": _preview_payload(last_payload),
     }
+
 
 
 def test_api_connection(

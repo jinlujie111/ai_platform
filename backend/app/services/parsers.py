@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import Any
 
 
-SUPPORTED_EXTENSIONS = {".txt", ".md", ".pdf", ".docx", ".csv", ".xlsx", ".pptx"}
+SUPPORTED_EXTENSIONS = {".txt", ".md", ".pdf", ".doc", ".docx", ".csv", ".xlsx", ".pptx"}
+# API 接口文档识别额外支持的类型（与知识库解析共用 parsers）
+API_DOC_EXTENSIONS = {".txt", ".md", ".pdf", ".doc", ".docx"}
 
 # Prefer strict UTF-8, then common Chinese Windows encodings (GB18030 ⊃ GBK/GB2312).
 _TEXT_ENCODINGS = (
@@ -87,6 +89,8 @@ def parse_document(path: Path) -> list[tuple[str, dict[str, Any]]]:
             (page.extract_text() or "", {"page": number})
             for number, page in enumerate(PdfReader(str(path)).pages, start=1)
         ]
+    if ext == ".doc":
+        return [(parse_legacy_doc(path), {})]
     if ext == ".docx":
         from docx import Document
 
@@ -120,6 +124,79 @@ def parse_document(path: Path) -> list[tuple[str, dict[str, Any]]]:
             sections.append((text, {"page": number}))
         return sections
     raise AssertionError("unreachable")
+
+def parse_legacy_doc(path: Path) -> str:
+    """Parse Word 2003 XML .doc, or fall back to binary text scrape for OLE .doc."""
+    raw = path.read_bytes()
+    stripped = raw.lstrip()
+    if stripped.startswith(b"<?xml") or stripped.startswith(b"<w:wordDocument") or stripped.startswith(
+        b"<pkg:package"
+    ):
+        return _extract_word_ml_text(raw)
+    # OLE Compound Document (.doc binary): best-effort readable UTF-16/ASCII scrape
+    return _scrape_ole_doc_text(raw)
+
+
+def _extract_word_ml_text(raw: bytes) -> str:
+    from xml.etree import ElementTree as ET
+
+    text = decode_text_bytes(raw)
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return clean_text(re.sub(r"<[^>]+>", "\n", text))
+
+    chunks: list[str] = []
+    for el in root.iter():
+        tag = el.tag.rsplit("}", 1)[-1].lower()
+        if tag in {"t", "instrtext"} and el.text:
+            chunks.append(el.text)
+        if tag in {"tab"}:
+            chunks.append("\t")
+        if tag in {"br", "cr"}:
+            chunks.append("\n")
+        if tag in {"p", "tr"}:
+            chunks.append("\n")
+        if tag == "tc":
+            chunks.append("\t")
+        if el.tail and el.tail.strip():
+            chunks.append(el.tail)
+    joined = "".join(chunks)
+    if len(joined.strip()) < 20:
+        joined = re.sub(r"<[^>]+>", "\n", text)
+    return clean_text(joined)
+
+
+def _scrape_ole_doc_text(raw: bytes) -> str:
+    """Extract printable runs from binary .doc when Word XML is unavailable."""
+    parts: list[str] = []
+    # UTF-16LE runs (common in Word binary)
+    try:
+        as_utf16 = raw.decode("utf-16-le", errors="ignore")
+        runs = re.findall(r"[\u4e00-\u9fffA-Za-z0-9_./:\\?&=+\-{}[\]\"',:;%() ]{4,}", as_utf16)
+        parts.extend(runs)
+    except Exception:
+        pass
+    as_latin = raw.decode("latin-1", errors="ignore")
+    ascii_runs = re.findall(r"[A-Za-z0-9_./:\\?&=+\-{}[\]\"',:;%() ]{6,}", as_latin)
+    parts.extend(ascii_runs)
+    text = "\n".join(parts)
+    cleaned = clean_text(text)
+    if len(cleaned) < 40:
+        raise ValueError(
+            "无法解析该 .doc 文件。请另存为 .docx / .pdf / .txt 后再上传。"
+        )
+    return cleaned
+
+
+def document_plain_text(path: Path, *, max_chars: int = 60000) -> str:
+    """Concatenate parsed sections into one plain-text blob (for LLM extraction)."""
+    sections = parse_document(path)
+    text = clean_text("\n\n".join(part for part, _meta in sections if part))
+    if len(text) > max_chars:
+        text = text[:max_chars] + "\n…(文档过长，已截断)"
+    return text
+
 
 def clean_text(text: str) -> str:
     text = unicodedata.normalize("NFKC", text or "")

@@ -6,7 +6,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Generator, Optional
+from typing import Any, Callable, Generator, Optional
 
 from sqlalchemy.orm import Session
 
@@ -14,7 +14,9 @@ from ..models import ChatTurnLog
 
 INPUT_MAX_CHARS = 8000
 OUTPUT_MAX_CHARS = 50000
-DETAIL_MAX_CHARS = 4000
+DETAIL_MAX_CHARS = 16000
+
+ProgressCallback = Callable[[dict[str, Any]], None]
 
 
 def _clip(text: str, limit: int) -> str:
@@ -45,14 +47,36 @@ class TraceCollector:
     """Collect ordered stages with wall-clock durations."""
 
     stages: list[dict[str, Any]] = field(default_factory=list)
+    on_event: Optional[ProgressCallback] = None
     _open: dict[str, float] = field(default_factory=dict)
     _pending_detail: dict[str, dict[str, Any]] = field(default_factory=dict)
+    _pending_name: dict[str, str] = field(default_factory=dict)
     _seq: int = 0
+
+    def _emit(self, payload: dict[str, Any]) -> None:
+        if not self.on_event:
+            return
+        try:
+            self.on_event(payload)
+        except Exception:
+            pass
 
     def start(self, stage_id: str, name: str = "", detail: Optional[dict[str, Any]] = None) -> None:
         self._open[stage_id] = time.perf_counter()
+        label = (name or stage_id or "").strip() or stage_id
+        self._pending_name[stage_id] = label
         if detail:
             self._pending_detail[stage_id] = dict(detail)
+        self._emit(
+            {
+                "type": "stage",
+                "action": "start",
+                "id": stage_id,
+                "name": label,
+                "running": True,
+                "detail": _safe_detail(detail),
+            }
+        )
 
     def end(
         self,
@@ -65,23 +89,33 @@ class TraceCollector:
     ) -> dict[str, Any]:
         t0 = self._open.pop(stage_id, None)
         pending_detail = self._pending_detail.pop(stage_id, None)
+        pending_name = self._pending_name.pop(stage_id, "")
         duration_ms = int((time.perf_counter() - t0) * 1000) if t0 is not None else 0
         merged: dict[str, Any] = {}
         if isinstance(pending_detail, dict):
             merged.update(pending_detail)
         if detail:
             merged.update(detail)
+        label = (name or pending_name or stage_id or "").strip() or stage_id
         self._seq += 1
         stage = {
             "seq": self._seq,
             "id": stage_id,
-            "name": name,
+            "name": label,
             "duration_ms": max(0, duration_ms),
             "status": status or "ok",
             "error": (error or "")[:500],
             "detail": _safe_detail(merged),
         }
         self.stages.append(stage)
+        self._emit(
+            {
+                "type": "stage",
+                "action": "end",
+                "running": False,
+                **stage,
+            }
+        )
         return stage
 
     @contextmanager
@@ -185,6 +219,11 @@ def persist_chat_turn_log(
                         "ok": t.get("ok"),
                         "error": t.get("error") or "",
                         "duration_ms": t.get("duration_ms"),
+                        "arguments": t.get("arguments") if isinstance(t.get("arguments"), dict) else None,
+                        "api": t.get("api") if isinstance(t.get("api"), dict) else None,
+                        "result": t.get("result") if isinstance(t.get("result"), (dict, list)) else None,
+                        "agentName": t.get("agentName") or t.get("agent_name") or "",
+                        "taskId": t.get("taskId") or t.get("task_id") or "",
                     }
                     for t in (tool_traces or [])[:50]
                     if isinstance(t, dict)

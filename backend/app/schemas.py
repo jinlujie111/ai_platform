@@ -22,6 +22,14 @@ class KnowledgeBaseBase(BaseModel):
     chroma_collection: str = "ai_platform_knowledge"
     top_k: int = Field(default=5, ge=1, le=50)
     score_threshold: float = Field(default=0.5, ge=0, le=1)
+    tags: list[str] = Field(default_factory=list)
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _coerce_kb_tags(cls, value):
+        from .services.data_tags import normalize_tags
+
+        return normalize_tags(value)
 
 
 class KnowledgeBaseCreate(KnowledgeBaseBase):
@@ -43,6 +51,16 @@ class KnowledgeBaseUpdate(BaseModel):
     chroma_collection: str | None = None
     top_k: int | None = Field(default=None, ge=1, le=50)
     score_threshold: float | None = Field(default=None, ge=0, le=1)
+    tags: list[str] | None = None
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _coerce_kb_tags(cls, value):
+        from .services.data_tags import normalize_tags
+
+        if value is None:
+            return None
+        return normalize_tags(value)
 
 
 class KnowledgeBaseOut(KnowledgeBaseBase):

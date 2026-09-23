@@ -1,7 +1,11 @@
 """FastAPI routes for datasource management and read-only SQL."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+import os
+import tempfile
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -28,8 +32,10 @@ from .schemas import (
 )
 from .services import datasource as ds_service
 from .services.api_datasource import is_api_datasource, list_catalogs
+from .services.api_doc_extract import extract_catalog_from_file
 from .services.cli_datasource import is_cli_datasource
 from .services.data_tags import tags_from_db, tags_to_db
+from .services.parsers import API_DOC_EXTENSIONS
 
 router = APIRouter(
     prefix="/api/datasources",
@@ -98,6 +104,54 @@ def _apply_status(db: Session, ds: DataSource, *, ok: bool, error: str = "") -> 
 @router.get("/catalogs")
 def list_datasource_catalogs(user: User = Depends(require_usable_user)):
     return {"ok": True, "catalogs": list_catalogs()}
+
+
+@router.post("/catalogs/extract-from-doc")
+async def extract_catalog_from_doc(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_usable_user),
+):
+    """Upload an API interface document; AI (or heuristic fallback) fills a custom catalog draft."""
+    filename = (file.filename or "api_doc").strip()
+    ext = Path(filename).suffix.lower()
+    if ext not in API_DOC_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的文档类型。请上传：{', '.join(sorted(API_DOC_EXTENSIONS))}",
+        )
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="文件为空")
+    max_bytes = int(os.getenv("MAX_UPLOAD_BYTES", str(50 * 1024 * 1024)))
+    if len(raw) > max_bytes:
+        raise HTTPException(status_code=400, detail="文件过大")
+
+    suffix = ext or ".txt"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as handle:
+            handle.write(raw)
+            tmp_path = Path(handle.name)
+        draft = await extract_catalog_from_file(
+            db,
+            path=tmp_path,
+            user_id=user.id,
+            is_admin=(user.role == "admin"),
+            use_ai=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"文档识别失败：{exc}") from exc
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    return {"ok": True, "draft": draft, "filename": filename}
 
 
 @router.get("", response_model=list[DataSourceOut])

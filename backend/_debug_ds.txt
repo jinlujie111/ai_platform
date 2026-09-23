@@ -1,0 +1,7 @@
+﻿params {'queryType': 'page', 'statisMonth': '202601', 'currentPage': 1, 'pageSize': 50, 'pagesFetched': 9}
+row_count 443 total 443 pages 9 truncated True
+agg {'cost_sum': 9698136.2274, 'cost_row_count': 443, 'cost_by_statis_month': {}, 'note': '合计请使用 aggregates.cost_sum / cost_by_statis_month，禁止用样例 rows 手工加总。'}
+cols ['comp_name_thrid', 'statis_month', 'cost', 'comp_code', 'product_code', 'product_name']
+ds 2 供应商对应接口的三方成本数据接口文档 api http://script-govern.100credit.cn/rest/dw_data/dac_costProduct
+extra {"catalog":"custom","method":"POST","content_type":"application/json","description":"三方成本明细数据,包含供应商、接口、三方成本数据,主要字段","virtual_table":"dac_costProduct","default_page_size":50,"token_in":"body","token_field":"token","result_codes":{"100002":"内部错误","100003":"参数错误","100014":"访问权限受制,禁止访问!","500007":"SQL模板解析异常","500008":"数据查询异常","500021":"IP访问受限","500023":"查询数据量超限,请修改筛选条件","500024":"请求路径不存在","500025":"接口配置错误","000000":"成功"},"defaults":{"queryType":"page","source":""},"request_params":[{"name":"statisMo
+has_pw True

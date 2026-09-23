@@ -48,7 +48,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { activatePanel } from '@/legacy/panels.js';
 
 const active = ref('model');
@@ -81,18 +81,14 @@ const groups = {
     { id: 'agent', label: 'Agent 管理', icon: icon.agent, capability: 'agent' },
     { id: 'mcp', label: 'MCP 管理', icon: icon.mcp, capability: 'mcp' },
     { id: 'skill', label: 'Skill 管理', icon: icon.skill, capability: 'skill' },
-        { id: 'tool', label: 'Tool 设置', icon: icon.tool, capability: 'tool' },
-        { id: 'sandbox', label: '沙箱环境', icon: icon.sandbox },
-        { id: 'api', label: 'API 设置', icon: icon.api },
+    { id: 'tool', label: 'Tool 设置', icon: icon.tool, capability: 'tool' },
+    { id: 'sandbox', label: '沙箱环境', icon: icon.sandbox },
   ],
   gov: [
-    { id: 'dataprocess', label: '数据处理', icon: icon.dataprocess },
     { id: 'gateway', label: 'Gateway 管理', icon: icon.model, adminOnly: true },
     { id: 'gateway-usage', label: '用量统计', icon: icon.api },
     { id: 'chat-trace', label: '会话流转', icon: icon.dataprocess },
-    { id: 'permission', label: '权限与审计', icon: icon.permission },
     { id: 'authz', label: '授权管理', icon: icon.authz, adminOnly: true },
-    { id: 'dataoutput', label: '数据输出', icon: icon.dataoutput },
   ],
 };
 
@@ -124,6 +120,8 @@ function refreshAccess() {
 
 async function select(panelId) {
   refreshAccess();
+  const disabled = new Set(['api', 'dataprocess', 'dataoutput', 'permission', 'users']);
+  if (disabled.has(panelId)) return;
   if (panelId === 'authz' && !isAdmin.value) return;
   if (panelId === 'gateway' && !isAdmin.value) return;
   if (['agent', 'mcp', 'skill', 'tool'].includes(panelId) && !caps.value[panelId]) return;
@@ -139,11 +137,22 @@ async function select(panelId) {
   }
 }
 
+function onPanelChanged(event) {
+  const panelId = event?.detail?.panelId;
+  if (panelId) active.value = panelId;
+}
+
 onMounted(() => {
   refreshAccess();
   window.addEventListener('ai-platform-auth-changed', refreshAccess);
+  window.addEventListener('ai-platform-panel-changed', onPanelChanged);
   const current = document.querySelector('.modal-panel.active')?.id?.replace(/^panel-/, '');
   if (current) active.value = current;
+});
+
+onUnmounted(() => {
+  window.removeEventListener('ai-platform-auth-changed', refreshAccess);
+  window.removeEventListener('ai-platform-panel-changed', onPanelChanged);
 });
 </script>
 
