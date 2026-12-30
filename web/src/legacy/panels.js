@@ -8,10 +8,12 @@ export const panelLoaders = {
   mcp: () => import('./parts/mcp.js'),
   skill: () => import('./parts/skill.js'),
   tool: () => import('./parts/setup.js'),
+  sandbox: async () => ({ partId: 'sandbox' }),
   dataprocess: () => import('./parts/pipelines.js'),
   permission: () => import('./parts/permission.js'),
   authz: async () => ({ partId: 'authz' }),
   'gateway-usage': async () => ({ partId: 'gateway-usage' }),
+  'chat-trace': async () => ({ partId: 'chat-trace' }),
   gateway: async () => ({ partId: 'gateway' }),
   api: async () => ({ partId: 'api' }),
   dataoutput: async () => ({ partId: 'dataoutput' }),
@@ -23,6 +25,8 @@ export async function prefetchPanel(panelId) {
 }
 
 export async function activatePanel(panelId, api = window.__AI_PLATFORM__) {
+  const disabled = new Set(['api', 'dataprocess', 'dataoutput', 'permission', 'users']);
+  if (disabled.has(panelId)) return;
   await prefetchPanel(panelId);
   if (!api) return;
   switch (panelId) {
@@ -49,6 +53,9 @@ export async function activatePanel(panelId, api = window.__AI_PLATFORM__) {
     case 'tool':
       api.initToolPanel?.();
       break;
+    case 'sandbox':
+      api.initSandboxPanel?.();
+      break;
     case 'dataprocess':
       await api.loadPipelines?.();
       break;
@@ -63,6 +70,9 @@ export async function activatePanel(panelId, api = window.__AI_PLATFORM__) {
       break;
     case 'gateway-usage':
       api.initGatewayUsagePanel?.();
+      break;
+    case 'chat-trace':
+      api.initChatTracePanel?.();
       break;
     case 'gateway':
       api.initGatewayAdminPanel?.();

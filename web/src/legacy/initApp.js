@@ -90,7 +90,9 @@ export function initApp() {
     'custom_skill_market',
     'user_agent_configs',
     'active_agent_id',
+    'user_data_tags',
     'ai_platform_tool_settings',
+    'ai_platform_sandbox_settings',
     'knowledge_api_configs',
     'knowledge_credentials',
     'knowledge_self_enabled',
@@ -101,6 +103,7 @@ export function initApp() {
     'ai_platform_conversations',
     'ai_platform_current_conversation',
     'ai_platform_approval_audit',
+    'datasource_online_map',
   ]);
   let workspaceHydrated = false;
   let workspaceSyncTimer = null;
@@ -214,6 +217,350 @@ export function initApp() {
 
   let dataSources = [];
   let editingDsId = null;
+  let dsApiCatalogs = [];
+  let dsSchemaDraft = {
+    request_params: [],
+    response_fields: [],
+    method: 'POST',
+    result_codes: {},
+    default_page_size: 10,
+    description: '',
+    virtual_table: '',
+    token_in: 'body',
+    token_field: 'token',
+  };
+  let dsSchemaTab = 'param';
+  const DS_SCHEMA_TYPES = ['string', 'int', 'double', 'bool'];
+
+  function isApiDs(ds) {
+    const type = typeof ds === 'string' ? ds : (ds?.type || '');
+    return ['api', 'http', 'https'].includes(String(type).toLowerCase());
+  }
+
+  function isCliDs(ds) {
+    const type = typeof ds === 'string' ? ds : (ds?.type || '');
+    return ['cli', 'command', 'shell'].includes(String(type).toLowerCase());
+  }
+
+  function parseDsExtra(ds) {
+    try {
+      const raw = (ds?.extra || '').trim();
+      if (raw.startsWith('{')) return JSON.parse(raw);
+    } catch (_) { /* ignore */ }
+    return {};
+  }
+
+  function defaultCostProductCatalog() {
+    return {
+      id: 'dws_dac_cost_product_v2_m',
+      name: '成本产品月表',
+      description: 'dws_dac_cost_product_v2_m 测算成本接口（V2.3）',
+      version: 'V2.3',
+      method: 'POST',
+      default_url: 'http://script-govern.100credit.cn/rest/srm/costProduct',
+      virtual_table: 'dws_dac_cost_product_v2_m',
+      request_params: [
+        { name: 'statisMonth', type: 'string', required: true, comment: '账单月份 YYYYMM；多月一次查询用英文逗号分隔，如 202601,202602,202603' },
+        { name: 'compCode', type: 'string', required: false, comment: '供应商代码' },
+        { name: 'source', type: 'string', required: false, comment: '环境: 正式 / 预发' },
+        { name: 'queryType', type: 'string', required: true, comment: 'all=单次全量；page=自动翻页拉全量' },
+        { name: 'currentPage', type: 'int', required: false, comment: '起始页（分页拉全量从 1 起）' },
+        { name: 'pageSize', type: 'int', required: false, comment: '每页条数，默认 10，系统会连续请求直到取完' },
+      ],
+      response_fields: [
+        { name: 'statisMonth', comment: '账单月份' },
+        { name: 'compCode', comment: '供应商代码' },
+        { name: 'productName', comment: '海纳中文名' },
+        { name: 'thirdName', comment: '三方接口名称' },
+        { name: 'cost', comment: '测算成本' },
+        { name: 'price', comment: '测算单价' },
+      ],
+    };
+  }
+
+  async function loadDsApiCatalogs() {
+    try {
+      const data = await datasourceApi('/catalogs');
+      const list = Array.isArray(data?.catalogs) ? data.catalogs : [];
+      if (list.length) dsApiCatalogs = list;
+    } catch (_) {
+      if (!dsApiCatalogs.length) dsApiCatalogs = [defaultCostProductCatalog()];
+    }
+    if (!dsApiCatalogs.length) dsApiCatalogs = [defaultCostProductCatalog()];
+    return dsApiCatalogs;
+  }
+
+  function getDsCatalog(id) {
+    if (id === 'custom') {
+      return {
+        id: 'custom',
+        name: '自定义 HTTP JSON',
+        description: '自行维护请求参数与响应字段',
+        version: '',
+        method: 'POST',
+        default_url: '',
+        request_params: [],
+        response_fields: [],
+      };
+    }
+    return dsApiCatalogs.find((item) => item.id === id) || defaultCostProductCatalog();
+  }
+
+  function normalizeDsParam(item) {
+    return {
+      name: String(item?.name || '').trim(),
+      type: DS_SCHEMA_TYPES.includes(item?.type) ? item.type : 'string',
+      required: Boolean(item?.required),
+      comment: String(item?.comment || ''),
+    };
+  }
+
+  function normalizeDsField(item) {
+    return {
+      name: String(item?.name || '').trim(),
+      type: DS_SCHEMA_TYPES.includes(item?.type) ? item.type : 'string',
+      comment: String(item?.comment || ''),
+    };
+  }
+
+  function schemaFromCatalog(catalog, extra) {
+    const tokenName = catalog?.token_field || extra?.token_field || 'token';
+    const reqSource = extra && Array.isArray(extra.request_params)
+      ? extra.request_params
+      : (catalog?.request_params || []);
+    const respSource = extra && Array.isArray(extra.response_fields)
+      ? extra.response_fields
+      : (catalog?.response_fields || []);
+    return {
+      request_params: reqSource
+        .filter((item) => item && item.name && item.name !== tokenName && item.name !== 'token')
+        .map(normalizeDsParam),
+      response_fields: respSource.filter((item) => item && item.name).map(normalizeDsField),
+      method: String(extra?.method || catalog?.method || 'POST').toUpperCase(),
+      result_codes: (extra?.result_codes && typeof extra.result_codes === 'object')
+        ? extra.result_codes
+        : (catalog?.result_codes || {}),
+      default_page_size: Number(extra?.default_page_size || catalog?.default_page_size || 10) || 10,
+      description: String(extra?.description || catalog?.description || ''),
+      virtual_table: String(extra?.virtual_table || catalog?.virtual_table || ''),
+      token_in: String(extra?.token_in || catalog?.token_in || 'body'),
+      token_field: String(tokenName || 'token'),
+    };
+  }
+
+  function setDsDocImportStatus(kind, text) {
+    const el = document.getElementById('dsDocImportStatus');
+    if (!el) return;
+    if (!text) {
+      el.hidden = true;
+      el.textContent = '';
+      el.className = 'form-help ds-doc-import__status';
+      return;
+    }
+    el.hidden = false;
+    el.textContent = text;
+    el.className = 'form-help ds-doc-import__status' + (kind ? ' is-' + kind : '');
+  }
+
+  function applyDsDocDraft(draft) {
+    if (!draft || typeof draft !== 'object') return;
+    const typeEl = document.getElementById('dsType');
+    if (typeEl) typeEl.value = 'api';
+    syncDsTypeExtras('api');
+
+    const catalogEl = document.getElementById('dsCatalog');
+    if (catalogEl) catalogEl.value = 'custom';
+
+    const nameEl = document.getElementById('dsName');
+    if (nameEl && draft.name) nameEl.value = draft.name;
+
+    const urlEl = document.getElementById('dsUrl');
+    if (urlEl && draft.default_url) urlEl.value = draft.default_url;
+
+    const queryEl = document.getElementById('dsQueryType');
+    if (queryEl && draft.default_query_type) queryEl.value = draft.default_query_type;
+
+    dsSchemaDraft = schemaFromCatalog(
+      {
+        id: 'custom',
+        name: draft.name || '自定义 HTTP JSON',
+        method: draft.method || 'POST',
+        token_field: draft.token_field || 'token',
+        token_in: draft.token_in || 'body',
+        default_page_size: draft.default_page_size,
+        description: draft.description,
+        virtual_table: draft.virtual_table,
+        result_codes: draft.result_codes || {},
+        request_params: draft.request_params || [],
+        response_fields: draft.response_fields || [],
+      },
+      draft
+    );
+    // Keep token in schema draft metadata but still exclude from editable param rows
+    // (token is stored in password field). Re-include non-token params only.
+    renderDsApiSchema('custom');
+    markSaveReady('saveDsBtn', false);
+  }
+
+  async function importDsApiDoc(file) {
+    if (!file) return;
+    const nameEl = document.getElementById('dsDocFileName');
+    if (nameEl) nameEl.textContent = file.name;
+    setDsDocImportStatus('pending', '正在识别接口文档…');
+    const pickBtn = document.getElementById('dsDocPickBtn');
+    if (pickBtn) pickBtn.disabled = true;
+    try {
+      const body = new FormData();
+      body.append('file', file);
+      const data = await datasourceApi('/catalogs/extract-from-doc', {
+        method: 'POST',
+        body,
+      });
+      const draft = data?.draft;
+      if (!draft) throw new Error('未返回识别结果');
+      applyDsDocDraft(draft);
+      const mode = draft.extract_mode === 'ai' ? 'AI' : '规则';
+      const warn = draft.ai_warning ? `（${draft.ai_warning}）` : '';
+      const tip = `${mode}识别完成：${draft.request_params?.length || 0} 个请求参数，${draft.response_fields?.length || 0} 个响应字段。请填写 token 后测试。${warn}`;
+      setDsDocImportStatus(draft.ai_warning ? 'pending' : 'ok', tip);
+      showAppToast('接口文档已识别并填入表单', 'ok');
+    } catch (error) {
+      setDsDocImportStatus('error', error.message || String(error));
+      showAppToast(error.message || '文档识别失败', 'error');
+    } finally {
+      if (pickBtn) pickBtn.disabled = false;
+      const fileEl = document.getElementById('dsDocFile');
+      if (fileEl) fileEl.value = '';
+    }
+  }
+
+  function dsSchemaTypeOptions(selected) {
+    return DS_SCHEMA_TYPES.map((type) => (
+      `<option value="${type}"${type === selected ? ' selected' : ''}>${type}</option>`
+    )).join('');
+  }
+
+  function renderDsSchemaRows(kind) {
+    const isParam = kind === 'param';
+    const items = isParam ? dsSchemaDraft.request_params : dsSchemaDraft.response_fields;
+    if (!items.length) {
+      return `<div class="ds-schema-empty">暂无${isParam ? '请求参数' : '响应字段'}，点击「添加」</div>`;
+    }
+    return items.map((item, index) => `
+      <div class="ds-schema-row" data-schema-kind="${kind}" data-schema-index="${index}">
+        <input class="form-input ds-schema-name" data-schema-field="name" value="${escapeHtml(item.name || '')}" placeholder="字段名">
+        <select class="form-select ds-schema-type" data-schema-field="type">${dsSchemaTypeOptions(item.type || 'string')}</select>
+        ${isParam ? `<label class="ds-schema-req"><input type="checkbox" data-schema-field="required"${item.required ? ' checked' : ''}><span>必填</span></label>` : ''}
+        <input class="form-input ds-schema-comment" data-schema-field="comment" value="${escapeHtml(item.comment || '')}" placeholder="说明">
+        <button type="button" class="ds-schema-remove" data-schema-action="remove" title="删除">×</button>
+      </div>`).join('');
+  }
+
+  function renderDsApiSchema(catalogId) {
+    const el = document.getElementById('dsApiSchemaHint');
+    if (!el) return;
+    const catalog = getDsCatalog(catalogId || document.getElementById('dsCatalog')?.value);
+    const paramCount = (dsSchemaDraft.request_params || []).length;
+    const fieldCount = (dsSchemaDraft.response_fields || []).length;
+    const method = catalog.method || 'POST';
+    const version = catalog.version || '';
+    el.innerHTML = `
+      <div class="ds-api-schema__head">
+        <div class="ds-api-schema__identity">
+          <div class="ds-api-schema__title">${escapeHtml(catalog.name || catalog.id || '接口定义')}</div>
+          <div class="ds-api-schema__meta">
+            <span class="ds-api-method">${escapeHtml(method)}</span>
+            ${version ? `<span class="ds-api-ver">${escapeHtml(version)}</span>` : ''}
+          </div>
+        </div>
+        <button type="button" class="btn-ghost ds-schema-reset" data-schema-action="reset">恢复默认</button>
+      </div>
+      <div class="ds-schema-tabs" role="tablist">
+        <button type="button" class="ds-schema-tab${dsSchemaTab === 'param' ? ' is-active' : ''}" data-schema-action="tab-param">请求参数<em>${paramCount}</em></button>
+        <button type="button" class="ds-schema-tab${dsSchemaTab === 'field' ? ' is-active' : ''}" data-schema-action="tab-field">响应字段<em>${fieldCount}</em></button>
+      </div>
+      <div class="ds-schema-block" data-schema-pane="param" ${dsSchemaTab === 'param' ? '' : 'hidden'}>
+        <div class="ds-schema-block__head">
+          <strong>调用时自动带上 token，不必写入参数表</strong>
+          <button type="button" class="ds-schema-add" data-schema-action="add-param">+ 添加</button>
+        </div>
+        <div class="ds-schema-cols ds-schema-cols--param"><span>字段名</span><span>类型</span><span>必填</span><span>说明</span><span></span></div>
+        <div class="ds-schema-list ds-schema-list--param">${renderDsSchemaRows('param')}</div>
+      </div>
+      <div class="ds-schema-block" data-schema-pane="field" ${dsSchemaTab === 'field' ? '' : 'hidden'}>
+        <div class="ds-schema-block__head">
+          <strong>对话解析会读取这些返回字段</strong>
+          <button type="button" class="ds-schema-add" data-schema-action="add-field">+ 添加</button>
+        </div>
+        <div class="ds-schema-cols ds-schema-cols--field"><span>字段名</span><span>类型</span><span>说明</span><span></span></div>
+        <div class="ds-schema-list ds-schema-list--field">${renderDsSchemaRows('field')}</div>
+      </div>`;
+    bindDsSchemaEditor(el);
+  }
+
+  function bindDsSchemaEditor(root) {
+    if (!root || root.dataset.schemaBound) return;
+    root.dataset.schemaBound = '1';
+    root.addEventListener('input', (event) => {
+      const field = event.target?.dataset?.schemaField;
+      const row = event.target.closest('[data-schema-row], .ds-schema-row');
+      if (!field || !row) return;
+      const kind = row.dataset.schemaKind;
+      const index = Number(row.dataset.schemaIndex);
+      const list = kind === 'param' ? dsSchemaDraft.request_params : dsSchemaDraft.response_fields;
+      if (!list[index]) return;
+      list[index][field] = event.target.type === 'checkbox' ? event.target.checked : event.target.value;
+    });
+    root.addEventListener('change', (event) => {
+      const field = event.target?.dataset?.schemaField;
+      const row = event.target.closest('.ds-schema-row');
+      if (!field || !row) return;
+      const kind = row.dataset.schemaKind;
+      const index = Number(row.dataset.schemaIndex);
+      const list = kind === 'param' ? dsSchemaDraft.request_params : dsSchemaDraft.response_fields;
+      if (!list[index]) return;
+      list[index][field] = event.target.type === 'checkbox' ? event.target.checked : event.target.value;
+    });
+    root.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-schema-action]');
+      if (!button) return;
+      const action = button.dataset.schemaAction;
+      if (action === 'tab-param' || action === 'tab-field') {
+        dsSchemaTab = action === 'tab-field' ? 'field' : 'param';
+        renderDsApiSchema();
+        return;
+      }
+      if (action === 'add-param') {
+        dsSchemaTab = 'param';
+        dsSchemaDraft.request_params.push(normalizeDsParam({ name: '', type: 'string', required: false, comment: '' }));
+        renderDsApiSchema();
+        document.querySelector('.ds-schema-list--param .ds-schema-row:last-child [data-schema-field="name"]')?.focus();
+        return;
+      }
+      if (action === 'add-field') {
+        dsSchemaTab = 'field';
+        dsSchemaDraft.response_fields.push(normalizeDsField({ name: '', type: 'string', comment: '' }));
+        renderDsApiSchema();
+        document.querySelector('.ds-schema-list--field .ds-schema-row:last-child [data-schema-field="name"]')?.focus();
+        return;
+      }
+      if (action === 'reset') {
+        const catalog = getDsCatalog(document.getElementById('dsCatalog')?.value);
+        dsSchemaDraft = schemaFromCatalog(catalog, null);
+        renderDsApiSchema();
+        return;
+      }
+      if (action === 'remove') {
+        const row = button.closest('.ds-schema-row');
+        if (!row) return;
+        const kind = row.dataset.schemaKind;
+        const index = Number(row.dataset.schemaIndex);
+        if (kind === 'param') dsSchemaDraft.request_params.splice(index, 1);
+        else dsSchemaDraft.response_fields.splice(index, 1);
+        renderDsApiSchema();
+      }
+    });
+  }
 
   async function datasourceApi(path = '', options = {}) {
     const response = await apiFetch('/api/datasources' + path, options);
@@ -222,13 +569,41 @@ export function initApp() {
     if (!response.ok) {
       const detail = data.detail;
       let message = data.error || data.message || ('请求失败（HTTP ' + response.status + '）');
+      let extra = data;
       if (typeof detail === 'string') message = detail;
       else if (Array.isArray(detail)) {
         message = detail.map((item) => item.msg || JSON.stringify(item)).join('; ');
+      } else if (detail && typeof detail === 'object') {
+        message = detail.message || message;
+        extra = { ...data, ...detail };
       }
-      throw new Error(message);
+      const err = new Error(message);
+      err.result = extra;
+      throw err;
     }
     return data;
+  }
+
+  function getDsListEl() {
+    return document.getElementById('dsList') || dsListEl;
+  }
+
+  function resetDsListFilters() {
+    const search = document.getElementById('dsSearchInput');
+    const typeFilter = document.getElementById('dsTypeFilter');
+    const tagFilter = document.getElementById('dsTagFilter');
+    if (search) search.value = '';
+    if (typeFilter) typeFilter.value = '';
+    if (tagFilter) tagFilter.value = '';
+  }
+
+  function upsertDataSourceLocal(item) {
+    if (!item || item.id == null) return;
+    const list = Array.isArray(dataSources) ? dataSources.slice() : [];
+    const idx = list.findIndex((ds) => String(ds.id) === String(item.id));
+    if (idx >= 0) list[idx] = { ...list[idx], ...item };
+    else list.unshift(item);
+    dataSources = list;
   }
 
   async function loadDataSourcesFromApi() {
@@ -236,7 +611,10 @@ export function initApp() {
       const list = await datasourceApi('');
       dataSources = Array.isArray(list) ? list : [];
       await maybeMigrateLegacyDataSources();
+      await refreshMyMarketListings().catch(() => {});
       renderDataSourceList();
+      renderDatasourceMarket();
+      refreshSharedMarketCatalog('datasource').then(() => renderDatasourceMarket()).catch(() => {});
       updateChatDataSourceOptions();
       initOverview();
     } catch (error) {
@@ -304,36 +682,123 @@ export function initApp() {
   let mcpConfigs = loadStoredArray('user_mcp_configs');
   let skillConfigs = loadStoredArray('user_skill_configs');
   const SKILL_MARKET_PROMPTS = {
-    'data-verify': [
-      '你是数据验证校验助手。目标：确保涉及库内真实数据的结论都有工具证据。',
+    'dim-company': [
+      '你是客户维度（dim_company）查询助手。数据来自接口数据源，禁止全量拉取。',
       '',
-      '## 强制流程',
-      '1. 判断问题是否需要真实数据（配置值、条数、金额、名单、是否存在、现状等）。',
-      '2. 若需要：先调用 list_tables / describe_table / run_readonly_sql 查询，再作答。',
-      '3. 知识库文档只用于理解表结构、字段含义、业务口径；不得当作查询结果。',
-      '4. 没有工具返回前，禁止写「查询结果如下」「实际情况是」「当前配置为」等肯定表述。',
-      '5. 若无法调用工具，必须明确写「未实际查询数据库」，并说明原因与下一步。',
+      '## 硬性约束',
+      '1. 禁止无筛选条件调用接口（禁止空参、禁止“拉全表/全量客户”）。',
+      '2. 接口筛选入参共 4 个，必须且只能填写其中 1 个；禁止同时传多个。',
+      '3. 入参名以当前数据源「请求参数」配置为准（常见等价：apicode↔api_code↔apiCode；公司名称↔comp_name↔compName；优先级↔priority；账号类型↔code_type↔codeType）。',
+      '4. 用户未给出任一可用入参时：先追问，不要猜测空查。',
+      '5. token 由系统自动带上，不要填写。',
       '',
-      '## 输出要求',
-      '- 先给出可核验的结论（附工具依据）。',
-      '- 区分：工具返回的事实 / 文档口径说明 / 合理推断。',
-      '- SQL 使用只读查询，优先 LIMIT，避免全表扫描。',
-    ].join('\n'),
-    'sql-analyzer': [
-      '你是 SQL 查询分析助手。',
-      '1. 先确认数据源与表结构（必要时 list_tables / describe_table）。',
-      '2. 再编写并执行只读 SQL（run_readonly_sql）。',
-      '3. 解释结果含义，并给出可复现的 SQL。',
-      '禁止编造未查询到的数据。',
+      '## 互斥入参（必须且只能选 1 个）',
+      '| 入参 | 对应字段 | 何时选用 |',
+      '|---|---|---|',
+      '| apicode | api_code | 用户给出商户 ApiCode（最精确，优先） |',
+      '| 公司名称 | comp_name | 用户给出公司名称（可能多条，需说明并请收窄） |',
+      '| 优先级 | priority | 用户按客户等级筛选 |',
+      '| 账号类型 | code_type | 用户按账号类型筛选：1-内部账号,2-批量跑数,3-一般用户,4-特殊客户 |',
+      '',
+      '选择规则：用户同时提到多项时，按精度优先只保留 1 个——apicode > 公司名称 > 账号类型 > 优先级；并告知用户本次实际使用的入参。',
+      '',
+      '## 执行流程',
+      '1. 从用户话里抽出唯一最合适的筛选键与值。',
+      '2. 用 query_api_datasource，把该键值放进 params（只含这 1 个筛选字段）。',
+      '3. 根据返回解释字段含义；多条结果时列出关键列（api_code、comp_name、priority、code_type 等）并请用户确认。',
+      '4. 需要下游成本等明细时：先拿到 api_code / comp_id，再带过滤条件查，禁止无过滤拉全量。',
+      '5. 无工具结果前，禁止写“查询结果如下”等肯定表述。',
+      '',
+      '## 常用输出字段',
+      '- 标识：api_code, comp_id, comp_name, short_name, crm_number',
+      '- 筛选相关：priority（客户等级）, code_type/code_type_name（账号类型）',
+      '- 分类：group_type, category_comp, category_license, category_business',
+      '- 业务线：business_type_1_code/name, business_type_2_code/name, business_scene, sub_business_scene',
+      '- 组织：dept_name, cust_dept, region_name, comp_zone, sale_id/sale_name',
+      '- 状态：status, is_test, is_delete, flag_qa, turnover_state, group_rating, cus_level',
+      '',
+      '## 字段字典（dim_company）',
+      '| 字段 | 含义 |',
+      '|---|---|',
+      '| api_code | 商户ApiCode |',
+      '| api_type | 商户类型 |',
+      '| dept_name | 部门名称 |',
+      '| crm_number | CRM工单号 |',
+      '| comp_id | 公司id连接crm的公司表标识 |',
+      '| code_type | 账号类型:1-内部账号,2-批量跑数,3-一般用户,4-特殊客户 |',
+      '| code_type_name | 账号类型:1-内部账号,2-批量跑数,3-一般用户,4-特殊客户 |',
+      '| status | 账号状态 |',
+      '| image_version | 画像版本号 |',
+      '| apply_type | 多次申请类型 |',
+      '| comp_type | 公司类型（用户中心）-用于老版本的多头产品,2018年初左右已经不再更新 |',
+      '| comp_name | 公司名称 |',
+      '| short_name | 公司简称 |',
+      '| priority | 客户等级 |',
+      '| province | 省份 |',
+      '| city | 城市 |',
+      '| comp_type_crm | 公司类型（CRM）-废弃字段 |',
+      '| comp_type1_code | 公司一级分类（财务）-CRM更名为牌照类型 |',
+      '| comp_type1_name | 公司一级分类-CRM更名为牌照类型 |',
+      '| comp_type2_code | 公司二级分类（财务）-CRM更名为子牌照类型 |',
+      '| comp_type2_name | 公司二级分类-CRM更名为子牌照类型 |',
+      '| group_type | 客群类型 |',
+      '| group_type_code | 客群类型码值 |',
+      '| comp_zone | 公司所属大区 |',
+      '| category1 | 一级类目-废弃字段 |',
+      '| category2 | 二级类目-废弃字段 |',
+      '| category3 | 三级类目-废弃字段 |',
+      '| category_comp | 公司分类 |',
+      '| category_license | 客户持牌机构分类 |',
+      '| category_business_code | 主营业务类型代码 |',
+      '| category_business | 主营业务类型 |',
+      '| create_time | 创建时间 |',
+      '| flag_qa | 是否QA测试账号:0.否,1.是 |',
+      '| business_type_1_code | 一级业务线代码 |',
+      '| business_type_1_name | 一级业务线名称 |',
+      '| business_type_2_code | 二级业务线代码 |',
+      '| business_type_2_name | 二级业务线名称 |',
+      '| region_code | 区域代码 |',
+      '| region_name | 区域名称 |',
+      '| sale_id | 销售ID |',
+      '| sale_name | 销售姓名 |',
+      '| level1 | 一级标签 |',
+      '| level1_code | 一级标签码值 |',
+      '| level2 | 二级标签 |',
+      '| level2_code | 二级标签码值 |',
+      '| level3 | 三级标签 |',
+      '| level3_code | 三级标签码值 |',
+      '| tag1 | 标签1,仅给行业报告分类使用 |',
+      '| tag1_code | 标签1码值,仅给行业报告分类使用 |',
+      '| tag2 | 标签2,仅给行业报告分类使用 |',
+      '| tag2_code | 标签2码值,仅给行业报告分类使用 |',
+      '| business_scene_code | 业务场景 |',
+      '| business_scene | 业务场景 |',
+      '| sub_business_scene_code | 子业务场景 |',
+      '| sub_business_scene | 子业务场景 |',
+      '| req_scene | 调用类型 |',
+      '| business_region_id | 业务区域ID |',
+      '| business_region_name | 业务区域 |',
+      '| is_some_way | 是否计入多头3.0:0-否,1-是 |',
+      '| is_test | 是否测试客户,0-正式,1-测试 |',
+      '| is_delete | 是否逻辑删除,0-未删除,1-逻辑删除 |',
+      '| cat_id | 牌照类目id |',
+      '| cat_name | 牌照类目name |',
+      '| loan_type | 贷款类型 |',
+      '| cust_dept | APICODE所属部门 |',
+      '| is_hlw_apicode | 是否互联网账号（部分互联网账号：仅用于给互联网部门展示产品调用量） |',
+      '| ext_attr_1 | 扩展字段-待用 |',
+      '| ext_attr_2 | 扩展字段-待用 |',
+      '| ext_attr_3 | 扩展字段-待用 |',
+      '| upgrade | 四六类升级客户 |',
+      '| cus_level | 客户分层等级 |',
+      '| turnover_state | 流转状态 |',
+      '| group_rating | 客户分组评级 |',
+      '| turnover_tag | 流转标签 |',
+      '| group_id | 客户分组编号 |',
     ].join('\n'),
   };
 
-  let agentConfigs = loadStoredArray('user_agent_configs').map((item) => {
-    if (!item || typeof item !== 'object') return item;
-    const next = { ...item };
-    delete next.modelId;
-    return next;
-  });
+  let agentConfigs = loadStoredArray('user_agent_configs');
   let activeAgentId = localStorage.getItem('active_agent_id') || '';
   let mcpMarketState = loadStoredObject('mcp_market_state');
   let skillMarketState = loadStoredObject('skill_market_state');
@@ -405,12 +870,13 @@ export function initApp() {
 
   const NAV_TITLES = {
     model: '模型配置',
-    datasource: '数据源接入',
+    datasource: '数据接入',
     kb: '知识库',
     mcp: 'MCP 管理',
     skill: 'Skill 管理',
     agent: 'Agent 管理',
     tool: 'Tool 设置',
+    sandbox: '沙箱环境',
     api: 'API 设置',
     dataprocess: '数据处理',
     permission: '权限与审计',
@@ -418,6 +884,7 @@ export function initApp() {
     authz: '授权管理',
     dataoutput: '数据输出',
       'gateway-usage': '用量统计',
+    'chat-trace': '会话流转',
     gateway: 'Gateway 管理',
   };
 
@@ -441,7 +908,21 @@ export function initApp() {
       id: 'run_readonly_sql',
       name: 'run_readonly_sql',
       title: '执行只读 SQL',
-      desc: '在指定数据源执行 SELECT/WITH/SHOW/DESCRIBE/EXPLAIN，禁止写操作',
+      desc: '在 SQL 数据源执行 SELECT/WITH/SHOW/DESCRIBE/EXPLAIN，禁止写操作',
+      source: '数据源',
+    },
+    {
+      id: 'query_api_datasource',
+      name: 'query_api_datasource',
+      title: '调用接口数据源',
+      desc: '按账单月份等参数调用 HTTP 接口（如成本产品月表），token 由系统自动带上',
+      source: '数据源',
+    },
+    {
+      id: 'invoke_cli_datasource',
+      name: 'invoke_cli_datasource',
+      title: '执行 CLI 数据源',
+      desc: '执行已配置的本地命令并解析标准输出为表格数据',
       source: '数据源',
     },
     {
@@ -450,6 +931,13 @@ export function initApp() {
       title: '知识库检索',
       desc: '在对话已选知识库中检索文档片段，回答制度/FAQ/文档类问题',
       source: '知识库',
+    },
+    {
+      id: 'fetch_web_page',
+      name: 'fetch_web_page',
+      title: '抓取网页',
+      desc: '抓取公开网页标题与正文，供 Agent 阅读、总结或提取页面内容',
+      source: '网页',
     },
     {
       id: 'list_pipelines',
@@ -514,6 +1002,13 @@ export function initApp() {
       desc: '按流水线/状态/关键字/日期查询运行日志',
       source: '流水线',
     },
+    {
+      id: 'run_sandbox_code',
+      name: 'run_sandbox_code',
+      title: '沙箱二次计算',
+      desc: '在受限 Python 中对最近一次查询的完整结果做合计、筛选或排名',
+      source: '沙箱',
+    },
   ];
 
   function defaultToolSettings() {
@@ -523,6 +1018,7 @@ export function initApp() {
       showTraces: true,
       allowMcp: true,
       allowPipeline: true,
+      allowSandbox: true,
       tools: Object.fromEntries(BUILTIN_TOOLS.map((item) => [item.id, true])),
     };
   }
@@ -549,6 +1045,214 @@ export function initApp() {
 
   let toolSettings = loadToolSettings();
 
+  const SANDBOX_SETTINGS_KEY = 'ai_platform_sandbox_settings';
+
+  function defaultSandboxLibraries() {
+    return [{ package: 'pandas', alias: 'pd', enabled: true }];
+  }
+
+  function normalizeSandboxLibraries(raw) {
+    const blocked = new Set([
+      'os', 'sys', 'subprocess', 'socket', 'pathlib', 'shutil', 'ctypes',
+      'multiprocessing', 'httpx', 'urllib', 'requests', 'builtins', 'importlib',
+    ]);
+    const reserved = new Set([
+      'rows', 'columns', 'params', 'meta', 'aggregates', 'result',
+      'json', 'math', 'statistics', 'Decimal', 'datetime', 'date', 'Counter', 'defaultdict',
+    ]);
+    const nameRe = /^[A-Za-z_]\w*$/;
+    const list = Array.isArray(raw) ? raw : defaultSandboxLibraries();
+    const seen = new Set();
+    const out = [];
+    list.slice(0, 20).forEach((item) => {
+      const packageName = String(item?.package || '').trim();
+      let alias = String(item?.alias || '').trim();
+      if (!nameRe.test(packageName) || blocked.has(packageName) || seen.has(packageName)) return;
+      if (!alias) alias = packageName;
+      if (!nameRe.test(alias) || reserved.has(alias)) return;
+      seen.add(packageName);
+      out.push({ package: packageName, alias, enabled: item?.enabled !== false });
+    });
+    return out;
+  }
+
+  function defaultSandboxSettings() {
+    return {
+      enabled: false,
+      timeoutSec: 30,
+      memoryMb: 256,
+      allowNetwork: false,
+      maxOutputChars: 20000,
+      libraries: defaultSandboxLibraries(),
+    };
+  }
+
+  function loadSandboxSettings() {
+    const defaults = defaultSandboxSettings();
+    try {
+      const raw = localStorage.getItem(SANDBOX_SETTINGS_KEY);
+      if (!raw) return defaults;
+      const parsed = JSON.parse(raw);
+      const merged = { ...defaults, ...(parsed && typeof parsed === 'object' ? parsed : {}) };
+      merged.libraries = normalizeSandboxLibraries(
+        parsed && Array.isArray(parsed.libraries) ? parsed.libraries : defaults.libraries,
+      );
+      return merged;
+    } catch (_) {
+      return defaults;
+    }
+  }
+
+  function persistSandboxSettings(settings) {
+    localStorage.setItem(SANDBOX_SETTINGS_KEY, JSON.stringify(settings));
+  }
+
+  let sandboxSettings = loadSandboxSettings();
+
+  function getSandboxConfigPayload() {
+    return {
+      enabled: Boolean(sandboxSettings.enabled),
+      timeoutSec: Math.min(120, Math.max(5, Number(sandboxSettings.timeoutSec) || 30)),
+      memoryMb: Math.min(1024, Math.max(64, Number(sandboxSettings.memoryMb) || 256)),
+      allowNetwork: Boolean(sandboxSettings.allowNetwork),
+      maxOutputChars: Math.min(50000, Math.max(2000, Number(sandboxSettings.maxOutputChars) || 20000)),
+      libraries: normalizeSandboxLibraries(sandboxSettings.libraries),
+    };
+  }
+
+  function fillSandboxSettingsForm() {
+    const enabled = document.getElementById('sandboxEnabled');
+    const timeout = document.getElementById('sandboxTimeout');
+    const memory = document.getElementById('sandboxMemory');
+    const maxOutput = document.getElementById('sandboxMaxOutput');
+    const denyNet = document.getElementById('sandboxDenyNetwork');
+    if (enabled) enabled.checked = Boolean(sandboxSettings.enabled);
+    if (timeout) timeout.value = String(sandboxSettings.timeoutSec || 30);
+    if (memory) memory.value = String(sandboxSettings.memoryMb || 256);
+    if (maxOutput) maxOutput.value = String(sandboxSettings.maxOutputChars || 20000);
+    if (denyNet) denyNet.checked = sandboxSettings.allowNetwork !== true;
+    renderSandboxLibraries();
+  }
+
+  function renderSandboxLibraries() {
+    const list = document.getElementById('sandboxLibraryList');
+    const addBox = document.getElementById('sandboxLibraryAdd');
+    const hint = document.getElementById('sandboxLibraryAdminHint');
+    if (!list) return;
+    const admin = typeof isPlatformAdmin === 'function' && isPlatformAdmin();
+    if (addBox) addBox.hidden = !admin;
+    if (hint) hint.hidden = admin;
+    const libraries = normalizeSandboxLibraries(sandboxSettings.libraries);
+    sandboxSettings.libraries = libraries;
+    list.innerHTML = libraries.map((item) => `
+      <div class="sandbox-lib-row">
+        <label>
+          <input type="checkbox" class="sandbox-lib-enabled" data-package="${escapeHtml(item.package)}" ${item.enabled ? 'checked' : ''} ${admin ? '' : 'disabled'}>
+          <code>${escapeHtml(item.alias)}</code>
+          <span>${escapeHtml(item.package)}</span>
+        </label>
+        ${admin ? `<button class="btn-secondary sandbox-lib-remove" type="button" data-package="${escapeHtml(item.package)}">移除</button>` : ''}
+      </div>
+    `).join('') || '<div class="form-help">还没有启用第三方库。</div>';
+  }
+
+  function readSandboxLibrariesFromForm() {
+    if (!(typeof isPlatformAdmin === 'function' && isPlatformAdmin())) {
+      return normalizeSandboxLibraries(sandboxSettings.libraries);
+    }
+    const rows = document.querySelectorAll('#sandboxLibraryList .sandbox-lib-row');
+    const current = normalizeSandboxLibraries(sandboxSettings.libraries);
+    const byPackage = new Map(current.map((item) => [item.package, item]));
+    const next = [];
+    rows.forEach((row) => {
+      const input = row.querySelector('.sandbox-lib-enabled');
+      const packageName = input?.dataset.package || '';
+      const known = byPackage.get(packageName);
+      if (!known) return;
+      next.push({ ...known, enabled: Boolean(input.checked) });
+    });
+    return normalizeSandboxLibraries(next);
+  }
+
+  function readSandboxSettingsFromForm() {
+    const timeout = Number(document.getElementById('sandboxTimeout')?.value);
+    const memory = Number(document.getElementById('sandboxMemory')?.value);
+    const maxOutput = Number(document.getElementById('sandboxMaxOutput')?.value);
+    return {
+      enabled: Boolean(document.getElementById('sandboxEnabled')?.checked),
+      timeoutSec: Number.isFinite(timeout) ? Math.min(120, Math.max(5, timeout)) : 30,
+      memoryMb: Number.isFinite(memory) ? Math.min(1024, Math.max(64, memory)) : 256,
+      allowNetwork: document.getElementById('sandboxDenyNetwork')?.checked === false,
+      maxOutputChars: Number.isFinite(maxOutput) ? Math.min(50000, Math.max(2000, maxOutput)) : 20000,
+      libraries: readSandboxLibrariesFromForm(),
+    };
+  }
+
+  function addSandboxLibraryFromForm() {
+    if (!(typeof isPlatformAdmin === 'function' && isPlatformAdmin())) return;
+    const packageName = String(document.getElementById('sandboxLibPackage')?.value || '').trim();
+    const alias = String(document.getElementById('sandboxLibAlias')?.value || '').trim();
+    const next = normalizeSandboxLibraries([
+      ...(sandboxSettings.libraries || []),
+      { package: packageName, alias, enabled: true },
+    ]);
+    if (!next.some((item) => item.package === packageName)) {
+      showAppToast('库名无效，或与内置名字冲突', 'error');
+      return;
+    }
+    sandboxSettings = { ...sandboxSettings, libraries: next };
+    const packageInput = document.getElementById('sandboxLibPackage');
+    const aliasInput = document.getElementById('sandboxLibAlias');
+    if (packageInput) packageInput.value = '';
+    if (aliasInput) aliasInput.value = '';
+    renderSandboxLibraries();
+    showAppToast('已加入列表，保存后生效', 'ok');
+  }
+
+  function showSandboxTestBanner(ok, text) {
+    const el = document.getElementById('sandboxTestBanner');
+    if (!el) return;
+    el.hidden = false;
+    el.className = 'ds-test-result ' + (ok ? 'ok' : 'error');
+    el.textContent = text;
+  }
+
+  function saveSandboxSettingsFromForm() {
+    sandboxSettings = readSandboxSettingsFromForm();
+    persistSandboxSettings(sandboxSettings);
+    fillSandboxSettingsForm();
+    showAppToast('沙箱配置已保存', 'ok');
+  }
+
+  async function testSandboxSettings() {
+    const btn = document.getElementById('testSandboxBtn');
+    const cfg = readSandboxSettingsFromForm();
+    cfg.enabled = true;
+    if (btn) { btn.disabled = true; btn.textContent = '探测中...'; }
+    try {
+      const res = await apiFetch('/api/sandbox/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ config: cfg }),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showSandboxTestBanner(false, j.detail || j.error || j.message || '探测失败');
+        return;
+      }
+      const sum = j.result?.cost_sum;
+      showSandboxTestBanner(true, (j.message || '探测成功') + (sum != null ? `（样例合计 ${sum}）` : ''));
+    } catch (e) {
+      showSandboxTestBanner(false, '探测失败：' + (e.message || e));
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '探测沙箱'; }
+    }
+  }
+
+  function initSandboxPanel() {
+    fillSandboxSettingsForm();
+  }
+
   function getToolConfigPayload() {
     const enabledTools = Object.entries(toolSettings.tools || {})
       .filter(([, on]) => on)
@@ -559,6 +1263,7 @@ export function initApp() {
       enabledTools,
       allowMcp: Boolean(toolSettings.allowMcp),
       allowPipeline: Boolean(toolSettings.allowPipeline),
+      allowSandbox: Boolean(toolSettings.allowSandbox !== false),
     };
   }
 
@@ -574,14 +1279,167 @@ export function initApp() {
       .filter((item) => item.prompt || item.description);
   }
 
+  function normalizeDataTags(values) {
+    const items = Array.isArray(values)
+      ? values
+      : String(values || '').split(/[,，]/);
+    const seen = new Set();
+    const out = [];
+    items.forEach((item) => {
+      const name = String(item || '').trim().slice(0, 20);
+      const key = name.toLowerCase();
+      if (!name || seen.has(key)) return;
+      seen.add(key);
+      out.push(name);
+    });
+    return out.slice(0, 12);
+  }
+
+  function loadDataTagCatalog() {
+    return normalizeDataTags(loadStoredArray('user_data_tags'));
+  }
+
+  function rememberDataTags(tags) {
+    const merged = normalizeDataTags([...(loadDataTagCatalog()), ...(tags || [])]);
+    localStorage.setItem('user_data_tags', JSON.stringify(merged));
+    return merged;
+  }
+
+  function collectKnownDataTags() {
+    return collectResourceDataTags();
+  }
+
+  function collectResourceDataTags() {
+    const fromDs = (dataSources || []).flatMap((item) => item?.tags || []);
+    const fromMcp = (mcpConfigs || []).flatMap((item) => item?.tags || []);
+    const fromKb = (knowledgeBases || []).flatMap((item) => item?.tags || []);
+    const fromApiKb = (apiKbConfigs || []).flatMap((item) => item?.tags || []);
+    return normalizeDataTags([...fromDs, ...fromMcp, ...fromKb, ...fromApiKb]);
+  }
+
+  function fillTagFilter(selectId, sourceTags) {
+    const select = document.getElementById(selectId);
+    if (!select) return;
+    const current = select.value;
+    const tags = normalizeDataTags(sourceTags);
+    select.innerHTML = '<option value="">全部标签</option>' + tags
+      .map((tag) => `<option value="${escapeHtml(tag)}">${escapeHtml(tag)}</option>`)
+      .join('');
+    if (tags.some((tag) => tag === current)) select.value = current;
+  }
+
+  function dsTagsOf(ds) {
+    return normalizeDataTags(ds?.tags);
+  }
+
+  let agentDraftTags = [];
+  let dsDraftTags = [];
+  let mcpDraftTags = [];
+  let paintAgentTags = () => {};
+  let paintDsTags = () => {};
+  let paintMcpTags = () => {};
+
+  function bindDataTagEditor(chipsId, inputId, suggestId, getTags, setTags) {
+    const chips = document.getElementById(chipsId);
+    const input = document.getElementById(inputId);
+    const suggest = document.getElementById(suggestId);
+    function paint() {
+      const tags = getTags();
+      if (chips) {
+        chips.innerHTML = tags.map((tag) => (
+          `<button type="button" class="data-tag" data-remove-tag="${escapeHtml(tag)}">${escapeHtml(tag)}<span aria-hidden="true">×</span></button>`
+        )).join('');
+      }
+      const known = collectKnownDataTags().filter(
+        (tag) => !tags.some((item) => item.toLowerCase() === tag.toLowerCase())
+      );
+      if (suggest) {
+        suggest.innerHTML = known.length
+          ? `<div class="data-tag-suggest">${known.slice(0, 10).map((tag) => (
+            `<button type="button" class="data-tag-suggest-item" data-add-tag="${escapeHtml(tag)}">${escapeHtml(tag)}</button>`
+          )).join('')}</div>`
+          : '';
+      }
+    }
+    function addTag(raw) {
+      const next = normalizeDataTags([...(getTags()), raw]);
+      setTags(next);
+      paint();
+    }
+    chips?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-remove-tag]');
+      if (!btn) return;
+      setTags(getTags().filter((tag) => tag !== btn.getAttribute('data-remove-tag')));
+      paint();
+    });
+    suggest?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-add-tag]');
+      if (!btn) return;
+      addTag(btn.getAttribute('data-add-tag'));
+    });
+    input?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ',') {
+        e.preventDefault();
+        addTag(input.value);
+        input.value = '';
+      } else if (e.key === 'Backspace' && !input.value) {
+        const tags = getTags();
+        if (tags.length) {
+          setTags(tags.slice(0, -1));
+          paint();
+        }
+      }
+    });
+    input?.addEventListener('blur', () => {
+      if (!input.value.trim()) return;
+      addTag(input.value);
+      input.value = '';
+    });
+    return paint;
+  }
+
   function persistAgentData() {
     localStorage.setItem('user_agent_configs', JSON.stringify(agentConfigs || []));
     localStorage.setItem('active_agent_id', activeAgentId || '');
   }
 
+  function getEnabledAgents() {
+    return (agentConfigs || []).filter((item) => item && item.enabled !== false);
+  }
+
+  /** @deprecated exclusive “对话中” removed; prefer getEnabledAgents() */
   function getActiveAgent() {
-    if (!activeAgentId) return null;
-    return (agentConfigs || []).find((item) => item.id === activeAgentId && item.enabled !== false) || null;
+    const enabled = getEnabledAgents();
+    if (!enabled.length) return null;
+    if (activeAgentId) {
+      const hit = enabled.find((item) => item.id === activeAgentId);
+      if (hit) return hit;
+    }
+    return enabled[0] || null;
+  }
+
+  function uniquePositiveIds(ids) {
+    const seen = new Set();
+    const out = [];
+    (ids || []).forEach((raw) => {
+      const id = Number(raw);
+      if (!Number.isFinite(id) || id <= 0 || seen.has(id)) return;
+      seen.add(id);
+      out.push(id);
+    });
+    return out;
+  }
+
+  function uniqueStringIds(ids) {
+    const seen = new Set();
+    const out = [];
+    (ids || []).forEach((raw) => {
+      const id = String(raw || '').trim();
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      out.push(id);
+    });
+    return out;
   }
 
   function defaultAgentToolPolicy() {
@@ -590,6 +1448,7 @@ export function initApp() {
       maxRounds: 6,
       allowMcp: true,
       allowPipeline: true,
+      allowSandbox: true,
     };
   }
 
@@ -600,6 +1459,7 @@ export function initApp() {
       name: String(item?.name || '').trim(),
       description: String(item?.description || '').trim(),
       enabled: item?.enabled !== false,
+      modelId: String(item?.modelId || '').trim(),
       skillIds: Array.isArray(item?.skillIds) ? item.skillIds.map(String) : [],
       knowledgeBaseIds: Array.isArray(item?.knowledgeBaseIds)
         ? item.knowledgeBaseIds.map(Number).filter((id) => Number.isFinite(id) && id > 0)
@@ -608,20 +1468,27 @@ export function initApp() {
         ? item.dataSourceIds.map(Number).filter((id) => Number.isFinite(id) && id > 0)
         : [],
       mcpServerIds: Array.isArray(item?.mcpServerIds) ? item.mcpServerIds.map(String) : [],
+      tags: normalizeDataTags(item?.tags),
       toolPolicy: {
         enabled: policy.enabled !== false,
         maxRounds: Math.min(10, Math.max(1, Number(policy.maxRounds) || 6)),
         allowMcp: Boolean(policy.allowMcp),
         allowPipeline: Boolean(policy.allowPipeline),
+        allowSandbox: policy.allowSandbox !== false,
       },
       createdAt: item?.createdAt || Date.now(),
     };
   }
 
-  function getSkillsPayloadForAgent(agent) {
-    if (!agent) return getEnabledSkillsPayload();
-    const idSet = new Set((agent.skillIds || []).map(String));
-    if (!idSet.size) return [];
+  function getSkillsPayloadForAgents(agents) {
+    const list = Array.isArray(agents) ? agents : (agents ? [agents] : []);
+    if (!list.length) return getEnabledSkillsPayload();
+    const idSet = new Set();
+    list.forEach((agent) => {
+      (agent?.skillIds || []).forEach((id) => idSet.add(String(id)));
+    });
+    // Agent 未勾选任何 Skill 时，回退到全局已启用 Skill，避免「Skill 开了但对话里完全没下发」。
+    if (!idSet.size) return getEnabledSkillsPayload();
     return (skillConfigs || [])
       .filter((item) => item && item.enabled !== false && idSet.has(String(item.id)))
       .map((item) => ({
@@ -633,28 +1500,66 @@ export function initApp() {
       .filter((item) => item.prompt || item.description);
   }
 
-  function getToolConfigPayloadForAgent(agent) {
+  function getSkillsPayloadForAgent(agent) {
+    return getSkillsPayloadForAgents(agent ? [agent] : []);
+  }
+
+  function getToolConfigPayloadForAgents(agents) {
     const base = getToolConfigPayload();
-    if (!agent) return base;
-    const policy = agent.toolPolicy || defaultAgentToolPolicy();
+    const list = Array.isArray(agents) ? agents : (agents ? [agents] : []);
+    if (!list.length) return base;
+    let enabled = false;
+    let maxRounds = 1;
+    let allowMcp = false;
+    let allowPipeline = false;
+    let allowSandbox = false;
+    list.forEach((agent) => {
+      const policy = agent?.toolPolicy || defaultAgentToolPolicy();
+      if (policy.enabled !== false) enabled = true;
+      maxRounds = Math.max(maxRounds, Math.min(10, Math.max(1, Number(policy.maxRounds) || 6)));
+      if (policy.allowMcp) allowMcp = true;
+      if (policy.allowPipeline) allowPipeline = true;
+      if (policy.allowSandbox !== false) allowSandbox = true;
+    });
     return {
       ...base,
-      enabled: policy.enabled !== false,
-      maxRounds: Math.min(10, Math.max(1, Number(policy.maxRounds) || base.maxRounds || 6)),
-      allowMcp: Boolean(policy.allowMcp),
-      allowPipeline: Boolean(policy.allowPipeline),
+      enabled,
+      maxRounds: Math.min(10, Math.max(1, maxRounds || base.maxRounds || 6)),
+      allowMcp,
+      allowPipeline,
+      allowSandbox,
     };
   }
 
-  function getMcpServersPayloadForAgent(agent) {
+  function getToolConfigPayloadForAgent(agent) {
+    return getToolConfigPayloadForAgents(agent ? [agent] : []);
+  }
+
+  function getMcpServersPayloadForAgents(agents) {
     const enabled = (mcpConfigs || []).filter((item) => item && item.enabled !== false && item.mcpJson);
-    if (!agent) {
+    const list = Array.isArray(agents) ? agents : (agents ? [agents] : []);
+    if (!list.length) {
       return enabled.map((item) => ({ name: item.name, config: item.mcpJson }));
     }
-    if (!agent.toolPolicy?.allowMcp) return [];
-    const idSet = new Set((agent.mcpServerIds || []).map(String));
-    const picked = idSet.size ? enabled.filter((item) => idSet.has(String(item.id))) : enabled;
+    const allowAny = list.some((agent) => agent?.toolPolicy?.allowMcp);
+    if (!allowAny) return [];
+    const idSet = new Set();
+    let includeAll = false;
+    list.forEach((agent) => {
+      if (!agent?.toolPolicy?.allowMcp) return;
+      const ids = agent.mcpServerIds || [];
+      if (!ids.length) {
+        includeAll = true;
+        return;
+      }
+      ids.forEach((id) => idSet.add(String(id)));
+    });
+    const picked = includeAll ? enabled : enabled.filter((item) => idSet.has(String(item.id)));
     return picked.map((item) => ({ name: item.name, config: item.mcpJson }));
+  }
+
+  function getMcpServersPayloadForAgent(agent) {
+    return getMcpServersPayloadForAgents(agent ? [agent] : []);
   }
 
   function getPermittedChatKnowledgeBaseIds() {
@@ -670,9 +1575,45 @@ export function initApp() {
       .filter((id) => Number.isFinite(id) && id > 0);
   }
 
+  function getModelById(id) {
+    const key = String(id || '').trim();
+    if (!key) return null;
+    return platformModels.find((item) => item.id === key) || null;
+  }
+
+  function getModelForAgent(agent) {
+    return getModelById(agent?.modelId) || getActiveModel();
+  }
+
+  function listSelectableModels() {
+    const seen = new Set();
+    const groups = [
+      { label: '路由策略', items: (platformModels || []).filter((item) => item.kind === 'route') },
+      { label: '逻辑模型', items: (platformModels || []).filter((item) => item.kind === 'model') },
+    ];
+    return groups.map((group) => ({
+      label: group.label,
+      items: group.items.filter((item) => {
+        if (!item?.id || seen.has(item.id)) return false;
+        seen.add(item.id);
+        return true;
+      }),
+    })).filter((group) => group.items.length);
+  }
+
   function resolveChatRuntime() {
-    const agent = getActiveAgent();
-    const model = getActiveModel();
+    const agents = getEnabledAgents();
+    const agent = agents.length ? {
+      id: agents.map((item) => item.id).filter(Boolean).join(','),
+      name: agents.map((item) => item.name).filter(Boolean).join('、'),
+      tags: uniqueStringIds(agents.flatMap((item) => normalizeDataTags(item.tags))),
+      knowledgeBaseIds: uniquePositiveIds(agents.flatMap((item) => item.knowledgeBaseIds || [])),
+      dataSourceIds: uniquePositiveIds(agents.flatMap((item) => item.dataSourceIds || [])),
+    } : null;
+    // 多 Agent 并存时用平台当前模型；单个 Agent 仍优先其绑定模型
+    const model = agents.length === 1
+      ? getModelForAgent(agents[0])
+      : getActiveModel();
     const permittedKb = new Set(getPermittedChatKnowledgeBaseIds());
     const permittedDs = new Set(getPermittedChatDataSourceIds());
     const chatKbIds = (agent
@@ -683,14 +1624,34 @@ export function initApp() {
       ? (agent.dataSourceIds || []).map(Number)
       : getSelectedChatDataSourceIds()
     ).filter((id) => Number.isFinite(id) && id > 0 && permittedDs.has(id));
+    const agentPayloads = agents.map((item) => {
+      const skills = getSkillsPayloadForAgents([item]);
+      const toolConfig = getToolConfigPayloadForAgents([item]);
+      const mcpServers = getMcpServersPayloadForAgents([item]);
+      return {
+        id: item.id,
+        name: item.name,
+        description: item.description || '',
+        tags: normalizeDataTags(item.tags),
+        knowledgeBaseIds: uniquePositiveIds(item.knowledgeBaseIds || []).filter((id) => permittedKb.has(id)),
+        dataSourceIds: uniquePositiveIds(item.dataSourceIds || []).filter((id) => permittedDs.has(id)),
+        skills,
+        toolConfig,
+        mcpServers,
+      };
+    });
     return {
       agent,
+      agents,
+      agentPayloads,
+      multiAgent: agentPayloads.length >= 1,
       model,
       chatKbIds,
       chatDsIds,
-      skills: getSkillsPayloadForAgent(agent),
-      toolConfig: getToolConfigPayloadForAgent(agent),
-      mcpServers: getMcpServersPayloadForAgent(agent),
+      skills: getSkillsPayloadForAgents(agents),
+      toolConfig: getToolConfigPayloadForAgents(agents),
+      sandboxConfig: getSandboxConfigPayload(),
+      mcpServers: getMcpServersPayloadForAgents(agents),
     };
   }
 
@@ -754,10 +1715,10 @@ export function initApp() {
                 <strong>${escapeHtml(tool.title)}</strong>
                 <code>${escapeHtml(tool.name)}</code>
               </div>
-              <span>${escapeHtml(tool.desc)}</span>
+              <p class="tool-row-desc">${escapeHtml(tool.desc)}</p>
             </div>
-            <span class="tool-toggle-state">${on ? '启用' : '停用'}</span>
-            <input type="checkbox" data-tool-id="${escapeHtml(tool.id)}" ${on ? 'checked' : ''}>
+            <span class="tool-row-switch" aria-hidden="true"></span>
+            <input type="checkbox" data-tool-id="${escapeHtml(tool.id)}" ${on ? 'checked' : ''} aria-label="${escapeHtml(tool.title)}">
           </label>`;
       }).join('');
       return `
@@ -864,34 +1825,44 @@ export function initApp() {
   }
 
   function persistModels() {
-    localStorage.setItem('configured_models', JSON.stringify(models));
-    localStorage.setItem('active_model_id', activeModelId || '');
+    models = [];
     window.models = models;
+    localStorage.setItem('configured_models', JSON.stringify([]));
+    localStorage.setItem('active_model_id', activeModelId || '');
   }
 
-  function updateCurrentModelLabel() {
-    const agent = getActiveAgent();
-    const active = getActiveModel()
-      || models.find((m) => m.id === activeModelId)
-      || models.find((m) => m.status === 'connected');
-    if (currentModelLabel) currentModelLabel.textContent = active ? (active.displayName || active.name) : '未配置模型';
-    const hint = document.querySelector('.input-hint');
-    if (hint) {
-      if (agent) {
-        const modelName = active ? (active.displayName || active.name) : '未绑定模型';
-        hint.textContent = '当前 Agent：' + agent.name + ' · 模型：' + modelName;
-      } else if (active) {
-        hint.textContent = '当前模型：' + (active.displayName || active.name) + ' · ' + (active.providerName || active.provider);
-      } else {
-        hint.textContent = '请先在配置中心设置并启用模型，或选择一个 Agent';
-      }
+  function discardPersonalModels() {
+    const personalIds = new Set((Array.isArray(models) ? models : []).map((m) => m.id).filter(Boolean));
+    let stored = [];
+    try {
+      stored = JSON.parse(localStorage.getItem('configured_models') || '[]');
+    } catch (_) {
+      stored = [];
     }
+    const hadStored = Array.isArray(stored) && stored.length > 0;
+    models = [];
+    window.models = models;
+    if (personalIds.has(activeModelId)) activeModelId = null;
+    if (personalIds.size || hadStored) persistModels();
+  }
+
+  discardPersonalModels();
+
+  function updateCurrentModelLabel() {
+    const enabledAgents = getEnabledAgents();
+    const active = (enabledAgents.length === 1
+      ? getModelForAgent(enabledAgents[0])
+      : getActiveModel())
+      || platformModels.find((m) => m.id === activeModelId)
+      || platformModels[0]
+      || null;
+    if (currentModelLabel) currentModelLabel.textContent = active ? (active.displayName || active.name) : '未配置模型';
     syncChatAgentPickerButton();
   }
 
   function setActiveModel(id) {
     activeModelId = id;
-    models.forEach((m) => { m.active = m.id === id; });
+    models.forEach((m) => { m.active = false; });
     platformModels.forEach((m) => { m.active = m.id === id; });
     persistModels();
     renderModelList();
@@ -1022,18 +1993,56 @@ export function initApp() {
 
   const pendingChatByConversation = new Map();
 
-  function markConversationPending(conversationId, pending) {
+  function markConversationPending(conversationId, pending, controller = null) {
     if (!conversationId) return;
-    if (pending) pendingChatByConversation.set(conversationId, { startedAt: Date.now() });
-    else pendingChatByConversation.delete(conversationId);
+    if (pending) {
+      pendingChatByConversation.set(conversationId, {
+        startedAt: Date.now(),
+        controller: controller || null,
+      });
+    } else {
+      pendingChatByConversation.delete(conversationId);
+    }
   }
 
   function isConversationPending(conversationId) {
     return Boolean(conversationId && pendingChatByConversation.has(conversationId));
   }
 
+  function getPendingChat(conversationId) {
+    return conversationId ? pendingChatByConversation.get(conversationId) : null;
+  }
+
+  function abortChat(conversationId = currentConversationId) {
+    const pending = getPendingChat(conversationId);
+    if (!pending?.controller) {
+      showAppToast('当前没有进行中的生成', 'warn');
+      return false;
+    }
+    try {
+      pending.controller.abort();
+    } catch (_) { /* ignore */ }
+    return true;
+  }
+
   function syncSendingStateForCurrentConversation() {
     setSendingState(isConversationPending(currentConversationId));
+  }
+
+  function setSendingState(sending) {
+    if (!sendBtn) return;
+    // 生成中可点「中止」，不再 disabled
+    sendBtn.disabled = false;
+    sendBtn.classList.toggle('is-sending', sending);
+    sendBtn.setAttribute('aria-busy', sending ? 'true' : 'false');
+    sendBtn.title = sending ? '中止生成' : '发送';
+    sendBtn.setAttribute('aria-label', sending ? '中止生成' : '发送');
+    const hint = document.querySelector('.input-hint');
+    if (hint) {
+      hint.textContent = sending
+        ? '生成中，点击右侧方块按钮可中止'
+        : 'Enter 发送，Shift+Enter 换行';
+    }
   }
 
   function stopKbPolling() {
@@ -1197,16 +2206,21 @@ export function initApp() {
     }
   }
 
-  function buildThinkingPanel({ thinking = '', toolTraces = [], expanded = false } = {}) {
+  function buildThinkingPanel({ thinking = '', toolTraces = [], flow = [], totalDurationMs = 0, expanded = false, multiAgent = null } = {}) {
     const traces = Array.isArray(toolTraces) ? toolTraces : [];
+    const stages = Array.isArray(flow) ? flow : [];
     const thinkingText = String(thinking || '').trim();
-    if (!thinkingText && !traces.length) return null;
+    const ma = multiAgent && typeof multiAgent === 'object' ? multiAgent : null;
+    if (!thinkingText && !traces.length && !stages.length && !ma) return null;
 
     const failCount = traces.filter((item) => item && item.ok === false).length;
     const bits = [];
+    if (ma) bits.push('Multi-Agent');
     if (thinkingText) bits.push('推理');
+    if (stages.length) bits.push(`${stages.length} 个阶段`);
     if (traces.length) bits.push(`${traces.length} 个工具`);
     if (failCount > 0) bits.push(`${failCount} 失败`);
+    if (totalDurationMs > 0) bits.push(formatDurationMs(totalDurationMs));
 
     const panel = document.createElement('details');
     panel.className = 'thinking-panel';
@@ -1216,13 +2230,46 @@ export function initApp() {
     summary.className = 'thinking-panel__summary';
     summary.innerHTML = `
       <span class="thinking-panel__icon" aria-hidden="true"></span>
-      <span class="thinking-panel__title">思考过程</span>
+      <span class="thinking-panel__title">${ma ? 'Multi-Agent 编排' : '思考过程'}</span>
       <span class="thinking-panel__meta">${escapeHtml(bits.join(' · ') || '点击展开')}</span>
       <span class="thinking-panel__hint">${expanded ? '收起' : '点击展开'}</span>`;
     panel.appendChild(summary);
 
     const body = document.createElement('div');
     body.className = 'thinking-panel__body';
+
+    if (ma) {
+      const plan = ma.plan || {};
+      const workers = Array.isArray(ma.workerResults) ? ma.workerResults : [];
+      const qa = ma.qa || {};
+      const maBlock = document.createElement('div');
+      maBlock.className = 'thinking-block';
+      const taskLines = (plan.tasks || []).map((t) => {
+        const deps = (t.depends_on || []).length ? ` ← ${ (t.depends_on || []).join(',') }` : '';
+        return `- ${escapeHtml(t.id || '')} · ${escapeHtml(t.agent_name || t.agentName || '')}${escapeHtml(deps)}：${escapeHtml(t.goal || '')}`;
+      }).join('<br>');
+      const workerLines = workers.map((w) => {
+        const st = w.status === 'ok' ? '✓' : '✗';
+        return `- ${st} ${escapeHtml(w.agentName || '')}（${escapeHtml(w.taskId || '')}，${formatDurationMs(w.durationMs || 0)}）`;
+      }).join('<br>');
+      const qaLine = qa.skipped
+        ? '质检：已跳过'
+        : (`质检：${qa.pass ? '通过' : '未通过'}${Array.isArray(qa.issues) && qa.issues.length ? ' · ' + escapeHtml(qa.issues.join('；')) : ''}`);
+      maBlock.innerHTML = `
+        <div class="thinking-block__label">编排计划（${escapeHtml(plan.mode || 'mixed')}）</div>
+        <div class="thinking-ma-plan">${taskLines || '无任务'}</div>
+        <div class="thinking-block__label" style="margin-top:8px">子 Agent 执行</div>
+        <div class="thinking-ma-workers">${workerLines || '无结果'}</div>
+        <div class="thinking-block__label" style="margin-top:8px">${qaLine}</div>`;
+      body.appendChild(maBlock);
+    }
+
+    if (stages.length) {
+      const flowBlock = document.createElement('div');
+      flowBlock.className = 'thinking-flow';
+      flowBlock.innerHTML = '<div class="thinking-block__label">执行阶段</div>' + renderChatTraceFlow(stages, totalDurationMs || stages.reduce((s, x) => s + (Number(x.duration_ms) || 0), 0));
+      body.appendChild(flowBlock);
+    }
 
     if (thinkingText) {
       const thinkBlock = document.createElement('div');
@@ -1238,9 +2285,10 @@ export function initApp() {
       const tools = document.createElement('div');
       tools.className = 'message-tools';
       tools.innerHTML = '<div class="tools-label">工具 / 命令</div>' + traces.map((trace) => {
+        const agentTag = trace.agentName ? `[${trace.agentName}] ` : '';
         const args = trace.arguments ? JSON.stringify(trace.arguments) : '';
         const bodyText = formatToolTraceBody(trace);
-        return `<div class="tool-trace ${trace.ok ? 'ok' : 'error'}"><div class="tool-trace__head">${escapeHtml(trace.tool || 'tool')}</div><div class="tool-trace__args">${escapeHtml(args)}</div><div class="tool-trace__body">${escapeHtml(bodyText)}</div></div>`;
+        return `<div class="tool-trace ${trace.ok ? 'ok' : 'error'}"><div class="tool-trace__head">${escapeHtml(agentTag + (trace.tool || 'tool'))}</div><div class="tool-trace__args">${escapeHtml(args)}</div><div class="tool-trace__body">${escapeHtml(bodyText)}</div></div>`;
       }).join('');
       body.appendChild(tools);
     }
@@ -1259,6 +2307,9 @@ export function initApp() {
       skipScroll = false,
       thinking = '',
       expandThinking = false,
+      flow = null,
+      totalDurationMs = 0,
+      multiAgent = null,
     } = options;
     const welcome = document.getElementById('welcomeState');
     if (welcome) welcome.remove();
@@ -1267,6 +2318,7 @@ export function initApp() {
     const thinkingText = String(thinking || split.thinking || '').trim();
     const answerText = role === 'assistant' ? (split.answer || String(content || '')) : String(content || '');
     const traces = Array.isArray(toolTraces) ? toolTraces : [];
+    const stages = Array.isArray(flow) ? flow : [];
 
     const wrapper = document.createElement('div');
     wrapper.className = 'message' + (role === 'user' ? ' user-message' : '') + (animate ? '' : ' no-anim');
@@ -1284,7 +2336,10 @@ export function initApp() {
       const thinkingPanel = buildThinkingPanel({
         thinking: thinkingText,
         toolTraces: traces,
+        flow: stages,
+        totalDurationMs,
         expanded: expandThinking,
+        multiAgent,
       });
       if (thinkingPanel) msgContent.appendChild(thinkingPanel);
     }
@@ -1320,30 +2375,168 @@ export function initApp() {
     return wrapper;
   }
 
+  let loadingTimer = null;
+  let loadingProgressState = { stages: [], startedAt: 0, running: null };
+
+  function renderLoadingProgressList() {
+    const list = document.getElementById('loadingProgressList');
+    if (!list) return;
+    const { stages, running, startedAt } = loadingProgressState;
+    const now = Date.now();
+    const rows = [];
+    stages.forEach((stage, idx) => {
+      const ok = (stage.status || 'ok') === 'ok';
+      rows.push(`<div class="loading-progress-item is-done ${ok ? 'is-ok' : 'is-err'}">
+        <span class="loading-progress-idx">${idx + 1}</span>
+        <span class="loading-progress-name">${escapeHtml(stage.name || stage.id || '步骤')}</span>
+        <span class="loading-progress-meta">${escapeHtml(formatDurationMs(stage.duration_ms || 0))}${ok ? '' : ' · 失败'}</span>
+      </div>`);
+    });
+    if (running) {
+      const elapsed = Math.max(0, now - (running.startedAt || startedAt || now));
+      rows.push(`<div class="loading-progress-item is-running">
+        <span class="loading-progress-idx"><span class="spin" aria-hidden="true"></span></span>
+        <span class="loading-progress-name">${escapeHtml(running.name || running.id || '处理中')}</span>
+        <span class="loading-progress-meta">进行中 · ${escapeHtml(formatDurationMs(elapsed))}</span>
+      </div>`);
+    }
+    list.innerHTML = rows.length
+      ? rows.join('')
+      : '<div class="loading-progress-item is-pending"><span class="loading-progress-name">等待开始…</span></div>';
+  }
+
+  function applyChatProgressEvent(payload) {
+    if (!payload || payload.type !== 'stage') return;
+    if (payload.action === 'start') {
+      loadingProgressState.running = {
+        id: payload.id,
+        name: payload.name || payload.id,
+        startedAt: Date.now(),
+      };
+    } else if (payload.action === 'end') {
+      loadingProgressState.stages.push({
+        id: payload.id,
+        name: payload.name || payload.id,
+        duration_ms: payload.duration_ms || 0,
+        status: payload.status || 'ok',
+        error: payload.error || '',
+      });
+      if (loadingProgressState.running?.id === payload.id) {
+        loadingProgressState.running = null;
+      }
+    }
+    renderLoadingProgressList();
+  }
+
+  async function readChatSse(response, { onProgress } = {}) {
+    if (!response.body || !response.body.getReader) {
+      const data = await response.json().catch(() => ({}));
+      return { type: response.ok ? 'done' : 'error', ...data, statusCode: response.status };
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalEvent = null;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const chunks = buffer.split('\n\n');
+      buffer = chunks.pop() || '';
+      for (const chunk of chunks) {
+        const dataLines = chunk
+          .split('\n')
+          .filter((line) => line.startsWith('data:'))
+          .map((line) => line.slice(5).trim())
+          .filter(Boolean);
+        if (!dataLines.length) continue;
+        let payload = null;
+        try {
+          payload = JSON.parse(dataLines.join('\n'));
+        } catch (_) {
+          continue;
+        }
+        if (!payload || typeof payload !== 'object') continue;
+        if (payload.type === 'progress') {
+          if (typeof onProgress === 'function') onProgress(payload.stage || payload);
+        } else if (payload.type === 'done' || payload.type === 'error') {
+          finalEvent = payload;
+        }
+      }
+    }
+    if (!finalEvent) {
+      throw new Error('流式响应未返回最终结果');
+    }
+    return finalEvent;
+  }
+
   function renderLoading(conversationId = currentConversationId) {
     document.getElementById('loadingIndicator')?.remove();
+    if (loadingTimer) {
+      window.clearInterval(loadingTimer);
+      loadingTimer = null;
+    }
+    loadingProgressState = { stages: [], startedAt: Date.now(), running: null };
     const wrapper = document.createElement('div');
     wrapper.className = 'loading-message';
     wrapper.id = 'loadingIndicator';
     if (conversationId) wrapper.dataset.conversationId = conversationId;
+    const startedAt = loadingProgressState.startedAt;
     wrapper.innerHTML = `
       <div class="message-avatar bot-avatar">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
       </div>
       <div class="loading-bubble">
         <div class="loading-bubble-title"><span class="spin" aria-hidden="true"></span>正在生成回复</div>
-        <p class="loading-bubble-desc">模型处理中，请稍候…</p>
-        <div class="loading-dots" aria-hidden="true"><div class="loading-dot"></div><div class="loading-dot"></div><div class="loading-dot"></div></div>
+        <p class="loading-bubble-desc" id="loadingBubbleDesc">模型处理中，请稍候…可随时中止</p>
+        <div class="loading-progress-list" id="loadingProgressList"></div>
+        <button type="button" class="loading-abort-btn" id="loadingAbortBtn">中止</button>
       </div>`;
     messagesEl.appendChild(wrapper);
+    renderLoadingProgressList();
+    document.getElementById('loadingAbortBtn')?.addEventListener('click', () => {
+      abortChat(conversationId);
+    });
     scrollToBottom();
+    loadingTimer = window.setInterval(() => {
+      const desc = document.getElementById('loadingBubbleDesc');
+      if (!desc || !document.getElementById('loadingIndicator')) {
+        if (loadingTimer) {
+          window.clearInterval(loadingTimer);
+          loadingTimer = null;
+        }
+        return;
+      }
+      const sec = Math.floor((Date.now() - startedAt) / 1000);
+      const runningName = loadingProgressState.running?.name;
+      if (runningName) {
+        desc.textContent = `当前：${runningName} · 已等待 ${sec} 秒`;
+      } else if (sec < 8) {
+        desc.textContent = '模型处理中，请稍候…可随时中止';
+      } else if (sec < 30) {
+        desc.textContent = `已等待 ${sec} 秒，可能正在调用数据接口…可随时中止`;
+      } else {
+        desc.textContent = `已等待 ${sec} 秒：接口翻页拉数可能较慢，可点「中止」取消`;
+      }
+      renderLoadingProgressList();
+    }, 1000);
   }
 
   function removeLoading(conversationId = null) {
     const el = document.getElementById('loadingIndicator');
-    if (!el) return;
+    if (!el) {
+      if (loadingTimer) {
+        window.clearInterval(loadingTimer);
+        loadingTimer = null;
+      }
+      return;
+    }
     if (conversationId && el.dataset.conversationId && el.dataset.conversationId !== conversationId) {
       return;
+    }
+    if (loadingTimer) {
+      window.clearInterval(loadingTimer);
+      loadingTimer = null;
     }
     el.remove();
   }
@@ -1443,17 +2636,8 @@ export function initApp() {
     });
   }
 
-  function setSendingState(sending) {
-    if (!sendBtn) return;
-    sendBtn.disabled = sending;
-    sendBtn.classList.toggle('is-sending', sending);
-    sendBtn.setAttribute('aria-busy', sending ? 'true' : 'false');
-  }
-
   function getActiveModel() {
-    return platformModels.find((m) => m.id === activeModelId)
-      || models.find((m) => m.id === activeModelId)
-      || null;
+    return platformModels.find((m) => m.id === activeModelId) || null;
   }
 
   function isGatewayModel(model) {
@@ -1495,6 +2679,10 @@ export function initApp() {
   }
 
   async function sendMessage() {
+    if (isConversationPending(currentConversationId)) {
+      abortChat(currentConversationId);
+      return;
+    }
     const text = queryInput.value.trim();
     if (!text) return;
     if (text.length > 2000) {
@@ -1506,10 +2694,6 @@ export function initApp() {
       });
       return;
     }
-    if (isConversationPending(currentConversationId)) {
-      showAppToast('当前会话仍在生成回复，请稍候', 'warn');
-      return;
-    }
 
     const runtime = resolveChatRuntime();
     const active = runtime.model;
@@ -1517,9 +2701,9 @@ export function initApp() {
       showChatNotice({
         title: '尚未选择模型',
         subtitle: '发送前需要完成配置',
-        message: runtime.agent
-          ? '请先在「模型配置」中添加模型并设为当前，再使用 Agent 对话。'
-          : '请先在配置中心添加模型，并点击「设为当前」，或选择一个已配置的 Agent。',
+        message: runtime.agents?.length
+          ? '请先为 Agent 选择基座模型，或在「模型配置」中选择平台模型并设为当前。'
+          : '请先在「模型配置」中选择平台模型，并点击「设为当前」。',
         type: 'warn',
         actionLabel: '去配置模型',
         onAction: () => openSettings('model'),
@@ -1530,7 +2714,7 @@ export function initApp() {
       showChatNotice({
         title: '缺少 API Key',
         subtitle: '当前模型未完成鉴权配置',
-        message: `模型「${active.displayName || active.name}」尚未填写 API Key。也可在「模型配置」中选择管理员已配置的平台模型（无需 Key）。`,
+        message: `模型「${active.displayName || active.name}」不可用。请在「模型配置」中选择管理员已配置的平台模型。`,
         type: 'warn',
         actionLabel: '去配置模型',
         onAction: () => openSettings('model'),
@@ -1549,13 +2733,18 @@ export function initApp() {
       showAppToast('会话创建失败，请重试', 'error');
       return;
     }
-    markConversationPending(requestConversationId, true);
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    markConversationPending(requestConversationId, true, controller);
     setSendingState(true);
     renderLoading(requestConversationId);
     try {
-      const res = await apiFetch('/api/chat', {
+      const res = await apiFetch('/api/chat?stream=1', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        signal: controller?.signal,
         body: JSON.stringify({
           message: text,
           model: buildModelPayload(active),
@@ -1571,18 +2760,38 @@ export function initApp() {
           }),
           dataSourceIds: chatDsIds,
           toolConfig: runtime.toolConfig,
+          sandboxConfig: runtime.sandboxConfig,
           skills: runtime.skills,
           mcpServers: runtime.mcpServers,
           agentId: runtime.agent?.id || '',
           agentName: runtime.agent?.name || '',
+          agentTags: runtime.agent?.tags || [],
+          multiAgent: Boolean(runtime.multiAgent),
+          // Always send Agent list when any Agent is enabled — AgentGraph requires workers[].
+          agents: (runtime.agentPayloads || []),
+          conversationId: requestConversationId,
         }),
       });
-      const j = await res.json().catch(() => ({}));
-      const answer = !res.ok
-        ? (j.answer || j.error || ('请求失败（HTTP ' + res.status + '）'))
+      const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+      let j = {};
+      if (contentType.includes('text/event-stream')) {
+        j = await readChatSse(res, {
+          onProgress: (evt) => applyChatProgressEvent(evt),
+        });
+      } else {
+        j = await res.json().catch(() => ({}));
+        if (!res.ok) j = { type: 'error', statusCode: res.status, ...j };
+        else j = { type: 'done', statusCode: res.status, ...j };
+      }
+      const failed = j.type === 'error' || (Number(j.statusCode) || 0) >= 400;
+      const answer = failed
+        ? (j.answer || j.error || ('请求失败（HTTP ' + (j.statusCode || res.status) + '）'))
         : (j.answer || '未返回结果');
-      const sources = !res.ok ? [] : (j.sources || []);
+      const sources = failed ? [] : (j.sources || []);
       const traces = j.toolTraces || [];
+      const flow = Array.isArray(j.flow) ? j.flow : loadingProgressState.stages.slice();
+      const totalDurationMs = Number(j.totalDurationMs) || 0;
+      const multiAgent = j.multiAgent || null;
       const split = splitThinkingContent(answer);
       const thinkingText = split.thinking || '';
       const answerText = split.answer || answer;
@@ -1601,20 +2810,29 @@ export function initApp() {
         removeLoading(requestConversationId);
         currentSources = sources;
         renderMessage('assistant', answerText, sources, false, traces, {
-          expandThinking: false,
+          expandThinking: Boolean(multiAgent),
           thinking: thinkingText,
+          flow,
+          totalDurationMs,
+          multiAgent,
         });
       } else {
         const conv = conversations.find((item) => item.id === requestConversationId);
         showAppToast(`会话「${conv?.title || '未命名'}」已收到回复`, 'ok');
       }
     } catch (e) {
-      const failText = '请求失败：' + (e.message || e);
+      const aborted = e?.name === 'AbortError'
+        || (typeof DOMException !== 'undefined' && e instanceof DOMException && e.name === 'AbortError')
+        || /aborted|abort/i.test(String(e?.message || ''));
+      const failText = aborted
+        ? '已中止生成。你可以修改问题后重新发送。'
+        : ('请求失败：' + (e.message || e));
       appendMessageToConversation(requestConversationId, 'assistant', failText, [], [], '');
       if (currentConversationId === requestConversationId) {
         removeLoading(requestConversationId);
         renderMessage('assistant', failText, [], false);
       }
+      if (aborted) showAppToast('已中止生成', 'ok');
     } finally {
       markConversationPending(requestConversationId, false);
       syncSendingStateForCurrentConversation();
@@ -1646,7 +2864,13 @@ export function initApp() {
   }
 
   // ===== Settings =====
+  const DISABLED_SETTINGS_PANELS = new Set(['api', 'dataprocess', 'dataoutput', 'permission', 'users']);
+
   function switchToPanel(panelId) {
+    if (DISABLED_SETTINGS_PANELS.has(panelId)) {
+      showAppToast('该功能已停用', 'warn');
+      panelId = 'model';
+    }
     if (panelId === 'users') {
       openPermissionUsersTab();
       return;
@@ -1658,7 +2882,7 @@ export function initApp() {
     }
     if (panelId === 'authz' && !isPlatformAdmin()) {
       showAppToast('仅管理员可进入授权管理', 'warn');
-      panelId = 'permission';
+      panelId = 'model';
     }
     if (panelId === 'gateway' && !isPlatformAdmin()) {
       showAppToast('仅管理员可配置逻辑模型与 Gateway 策略', 'warn');
@@ -1672,10 +2896,14 @@ export function initApp() {
       panel.classList.toggle('active', id === panelId);
     });
     if (modalTitleEl) modalTitleEl.textContent = NAV_TITLES[panelId] || '设置';
+    try {
+      window.dispatchEvent(new CustomEvent('ai-platform-panel-changed', { detail: { panelId } }));
+    } catch (_) { /* ignore */ }
     if (panelId === 'model') { loadPlatformModels().finally(() => renderModelList()); }
     if (panelId === 'gateway-usage') initGatewayUsagePanel();
+    if (panelId === 'chat-trace') initChatTracePanel();
     if (panelId === 'gateway') initGatewayAdminPanel();
-    if (panelId === 'datasource') renderDataSourceList();
+    if (panelId === 'datasource') loadDataSourcesFromApi();
     if (panelId === 'dataprocess') {
       loadPipelines();
       loadPipelineRuns();
@@ -1691,6 +2919,7 @@ export function initApp() {
     if (panelId === 'skill') initSkillPanel();
     if (panelId === 'agent') initAgentPanel();
     if (panelId === 'tool') initToolPanel();
+    if (panelId === 'sandbox') initSandboxPanel();
   }
 
   function openSettings(panelId) {
@@ -1861,9 +3090,7 @@ export function initApp() {
   }
 
   function openAddModel() {
-    renderProviderGrid();
-    resetAddModelForm();
-    addModelModal?.classList.add('open');
+    showAppToast('已改为仅使用平台模型，请在「模型配置」中选择管理员配置的逻辑模型或路由', 'warn');
   }
 
   function closeAddModel() {
@@ -1913,25 +3140,64 @@ export function initApp() {
     }
   }
 
+  function applyDsCatalogDefaults(catalogId, { fillUrl = true, resetSchema = true } = {}) {
+    const catalog = getDsCatalog(catalogId);
+    const urlEl = document.getElementById('dsUrl');
+    if (fillUrl && urlEl && catalog.default_url) urlEl.value = catalog.default_url;
+    const nameEl = document.getElementById('dsName');
+    if (nameEl && !nameEl.value.trim() && catalog.name && catalog.id !== 'custom') {
+      nameEl.placeholder = '如：' + catalog.name;
+    }
+    if (resetSchema) dsSchemaDraft = schemaFromCatalog(catalog, null);
+    renderDsApiSchema(catalogId);
+  }
+
   function syncDsTypeExtras(type) {
+    const api = isApiDs(type);
+    const cli = isCliDs(type);
+    const apiFields = document.getElementById('dsApiFields');
+    const cliFields = document.getElementById('dsCliFields');
+    const sqlFields = document.getElementById('dsSqlFields');
+    if (apiFields) apiFields.hidden = !api;
+    if (cliFields) cliFields.hidden = !cli;
+    if (sqlFields) sqlFields.hidden = api || cli;
     const kerberos = document.getElementById('dsKerberosGroup');
     const jdbc = document.getElementById('dsJdbcGroup');
-    if (kerberos) kerberos.style.display = type === 'hive' || type === 'spark' ? 'block' : 'none';
-    if (jdbc) jdbc.style.display = type === 'hive' || type === 'spark' ? 'block' : 'none';
+    if (kerberos) kerberos.style.display = !api && !cli && (type === 'hive' || type === 'spark') ? 'block' : 'none';
+    if (jdbc) jdbc.style.display = !api && !cli && (type === 'hive' || type === 'spark') ? 'block' : 'none';
+    if (api) renderDsApiSchema(document.getElementById('dsCatalog')?.value);
   }
 
   function resetAddDsForm() {
-    ['dsName', 'dsHost', 'dsPort', 'dsDatabase', 'dsUser', 'dsPassword', 'dsExtra', 'dsKerberos', 'dsJdbcUrl'].forEach((id) => {
+    ['dsName', 'dsHost', 'dsPort', 'dsDatabase', 'dsUser', 'dsPassword', 'dsExtra', 'dsKerberos', 'dsJdbcUrl', 'dsUrl', 'dsToken', 'dsApiSource', 'dsCliCommand', 'dsCliArgs', 'dsCliCwd', 'dsCliEnv'].forEach((id) => {
       const el = document.getElementById(id);
       if (el) el.value = '';
     });
     const typeEl = document.getElementById('dsType');
-    if (typeEl) typeEl.value = '';
+    if (typeEl) typeEl.value = 'api';
+    const catalogEl = document.getElementById('dsCatalog');
+    if (catalogEl) catalogEl.value = 'dws_dac_cost_product_v2_m';
+    const queryTypeEl = document.getElementById('dsQueryType');
+    if (queryTypeEl) queryTypeEl.value = 'page';
+    const timeoutEl = document.getElementById('dsCliTimeout');
+    if (timeoutEl) timeoutEl.value = '60';
+    const formatEl = document.getElementById('dsCliOutputFormat');
+    if (formatEl) formatEl.value = 'json_auto';
+    const shellEl = document.getElementById('dsCliShell');
+    if (shellEl) shellEl.checked = false;
     const queryOnly = document.getElementById('dsQueryOnly');
     if (queryOnly) queryOnly.checked = true;
-    syncDsTypeExtras('');
+    syncDsTypeExtras('api');
+    applyDsCatalogDefaults('dws_dac_cost_product_v2_m', { fillUrl: true });
+    dsDraftTags = [];
+    paintDsTags();
+    setDsDocImportStatus('', '');
+    const docName = document.getElementById('dsDocFileName');
+    if (docName) docName.textContent = '支持 .doc / .docx / .pdf / .txt';
     const password = document.getElementById('dsPassword');
     if (password) password.placeholder = '????????';
+    const token = document.getElementById('dsToken');
+    if (token) token.placeholder = '接口文档中的 token';
   }
 
   function fillDsForm(ds) {
@@ -1939,21 +3205,48 @@ export function initApp() {
       const el = document.getElementById(id);
       if (el) el.value = value == null ? '' : String(value);
     };
-    setVal('dsType', ds.type || '');
+    const api = isApiDs(ds);
+    const cli = isCliDs(ds);
+    const extra = parseDsExtra(ds);
+    setVal('dsType', ds.type || (api ? 'api' : (cli ? 'cli' : '')));
     setVal('dsName', ds.name || '');
-    setVal('dsHost', ds.host || '');
-    setVal('dsPort', ds.port || DEFAULT_PORTS[ds.type] || '');
-    setVal('dsDatabase', ds.database || '');
-    setVal('dsUser', ds.username || ds.user || '');
-    setVal('dsPassword', '');
-    setVal('dsExtra', ds.extra || '');
-    const queryOnly = document.getElementById('dsQueryOnly');
-    if (queryOnly) queryOnly.checked = isDsQueryOnly(ds);
-    const password = document.getElementById('dsPassword');
-    if (password) {
-      password.placeholder = ds.has_password ? '已保存密码，留空则不修改' : '????????';
+    if (api) {
+      const catalogId = extra.catalog || ds.database || 'dws_dac_cost_product_v2_m';
+      setVal('dsCatalog', catalogId);
+      setVal('dsUrl', ds.host || '');
+      setVal('dsToken', '');
+      setVal('dsQueryType', extra.defaults?.queryType || extra.queryType || 'page');
+      setVal('dsApiSource', extra.defaults?.source || '');
+      dsSchemaDraft = schemaFromCatalog(getDsCatalog(catalogId), extra);
+      applyDsCatalogDefaults(catalogId, { fillUrl: !ds.host, resetSchema: false });
+      const token = document.getElementById('dsToken');
+      if (token) token.placeholder = ds.has_password ? '已保存 token，留空则不修改' : '接口文档中的 token';
+    } else if (cli) {
+      setVal('dsCliCommand', extra.command || ds.host || '');
+      setVal('dsCliArgs', Array.isArray(extra.args) ? extra.args.join(' ') : (extra.args || ''));
+      setVal('dsCliCwd', extra.cwd || '');
+      setVal('dsCliTimeout', extra.timeout || 60);
+      setVal('dsCliOutputFormat', extra.output_format || 'json_auto');
+      setVal('dsCliEnv', extra.env && typeof extra.env === 'object' ? JSON.stringify(extra.env, null, 2) : '');
+      const shellEl = document.getElementById('dsCliShell');
+      if (shellEl) shellEl.checked = Boolean(extra.shell);
+    } else {
+      setVal('dsHost', ds.host || '');
+      setVal('dsPort', ds.port || DEFAULT_PORTS[ds.type] || '');
+      setVal('dsDatabase', ds.database || '');
+      setVal('dsUser', ds.username || ds.user || '');
+      setVal('dsPassword', '');
+      setVal('dsExtra', ds.extra || '');
+      const password = document.getElementById('dsPassword');
+      if (password) {
+        password.placeholder = ds.has_password ? '已保存密码，留空则不修改' : '????????';
+      }
     }
-    syncDsTypeExtras(ds.type || '');
+    const queryOnly = document.getElementById('dsQueryOnly');
+    if (queryOnly) queryOnly.checked = (api || cli) ? true : isDsQueryOnly(ds);
+    syncDsTypeExtras(ds.type || (api ? 'api' : (cli ? 'cli' : '')));
+    dsDraftTags = dsTagsOf(ds);
+    paintDsTags();
   }
 
   function isDsQueryOnly(ds) {
@@ -1961,20 +3254,226 @@ export function initApp() {
     return ds.query_only === true || ds.query_only === 1;
   }
 
+  let dsTestContext = null;
+
+  function looksLikeParamHint(value) {
+    const text = String(value || '').trim();
+    if (!text) return true;
+    if (/^\d+$/.test(text)) return false;
+    if (/(可选|必填|填写|例如)/.test(text)) return true;
+    if ((text.includes('：') || text.includes(':')) && /(环境|正式|测试|预发|供应商|客户)/.test(text)) return true;
+    return false;
+  }
+
+  function currentStatisMonth() {
+    const now = new Date();
+    now.setDate(1);
+    now.setMonth(now.getMonth() - 1);
+    return String(now.getFullYear()) + String(now.getMonth() + 1).padStart(2, '0');
+  }
+
+  function getDsRequestParamsForTest(ds, extraOverride) {
+    const extra = extraOverride || parseDsExtra(ds || {});
+    const catalog = getDsCatalog(extra.catalog || ds?.database || 'custom');
+    const tokenName = catalog.token_field || 'token';
+    const source = Array.isArray(extra.request_params) && extra.request_params.length
+      ? extra.request_params
+      : (catalog.request_params || []);
+    return source
+      .map(normalizeDsParam)
+      .filter((item) => item.name && item.name !== tokenName && item.name !== 'token');
+  }
+
+  function defaultDsTestValues(ds, extraOverride) {
+    const extra = extraOverride || parseDsExtra(ds || {});
+    const defaults = extra.defaults || {};
+    const values = {
+      queryType: defaults.queryType || 'page',
+      currentPage: 1,
+      pageSize: 5,
+      statisMonth: looksLikeParamHint(defaults.statisMonth) ? currentStatisMonth() : (defaults.statisMonth || currentStatisMonth()),
+    };
+    if (defaults.source && !looksLikeParamHint(defaults.source)) values.source = defaults.source;
+    if (defaults.compCode && !looksLikeParamHint(defaults.compCode)) values.compCode = defaults.compCode;
+    return values;
+  }
+
+  function renderDsTestParams(params, values) {
+    const host = document.getElementById('dsTestParams');
+    if (!host) return;
+    if (!params.length) {
+      host.innerHTML = '<div class="ds-test-empty">当前接口未配置请求参数，请先在编辑中添加</div>';
+      return;
+    }
+    host.innerHTML = params.map((item) => {
+      const raw = values[item.name] != null ? values[item.name] : '';
+      const val = looksLikeParamHint(raw) || String(raw) === String(item.comment || '') ? '' : raw;
+      const mark = item.required
+        ? '<span class="ds-test-flag is-required">必填</span>'
+        : '<span class="ds-test-flag">可选</span>';
+      const requiredAttr = item.required ? ' data-required="1"' : '';
+      const placeholder = item.comment || item.name;
+      if (item.name === 'queryType') {
+        return `<div class="form-group">
+          <label class="form-label">${escapeHtml(item.name)} ${mark}</label>
+          <select class="form-select" data-test-param="${escapeHtml(item.name)}"${requiredAttr}>
+            <option value="page"${val !== 'all' ? ' selected' : ''}>page · 分页拉取全部</option>
+            <option value="all"${val === 'all' ? ' selected' : ''}>all · 单次全量</option>
+          </select>
+        </div>`;
+      }
+      return `<div class="form-group">
+        <label class="form-label">${escapeHtml(item.name)} ${mark}</label>
+        <input class="form-input" data-test-param="${escapeHtml(item.name)}" data-placeholder="${escapeHtml(placeholder)}"${requiredAttr} value="${escapeHtml(String(val))}" placeholder="${escapeHtml(placeholder)}">
+      </div>`;
+    }).join('');
+  }
+
+  function readDsTestParams() {
+    const values = {};
+    document.querySelectorAll('#dsTestParams [data-test-param]').forEach((el) => {
+      const name = el.dataset.testParam;
+      const value = (el.value || '').trim();
+      const placeholder = (el.getAttribute('placeholder') || el.dataset.placeholder || '').trim();
+      if (!name || !value) return;
+      if (placeholder && value === placeholder) return;
+      if (looksLikeParamHint(value)) return;
+      values[name] = value;
+    });
+    return values;
+  }
+
+  function renderDsTestOutcome(state, message, result) {
+    const el = document.getElementById('dsTestResult');
+    if (!el) return;
+    if (!message && !result) {
+      el.hidden = true;
+      el.innerHTML = '';
+      el.className = 'ds-test-result';
+      return;
+    }
+    el.hidden = false;
+    el.className = 'ds-test-result' + (state ? ' is-' + state : '');
+    const rows = result?.rows || [];
+    const columns = result?.columns || (rows[0] ? Object.keys(rows[0]) : []);
+    const matched = result?.matched_fields || [];
+    let table = '';
+    if (rows.length && (matched.length || columns.length)) {
+      const extraCols = columns.filter((col) => !matched.includes(col));
+      const cols = (matched.length ? matched.concat(extraCols) : columns).slice(0, 12);
+      table = `<div class="ds-test-table-wrap"><table class="ds-test-table"><thead><tr>${
+        cols.map((col) => `<th${matched.includes(col) ? ' class="is-matched"' : ''}>${escapeHtml(col)}</th>`).join('')
+      }</tr></thead><tbody>${
+        rows.slice(0, 5).map((row) => `<tr>${
+          cols.map((col) => `<td>${escapeHtml(row[col] == null ? '' : String(row[col]))}</td>`).join('')
+        }</tr>`).join('')
+      }</tbody></table></div>`;
+    }
+    const sent = result?.params && typeof result.params === 'object'
+      ? Object.keys(result.params).map((key) => key + '=' + result.params[key]).join('，')
+      : '';
+    const preview = result?.payload_preview || result?.raw_preview || '';
+    const extraCount = Math.max(0, columns.length - matched.length);
+    el.innerHTML = `<div class="ds-test-result__msg">${escapeHtml(message || '')}</div>${
+      sent ? `<div class="ds-test-result__meta">实际请求：${escapeHtml(sent)}</div>` : ''
+    }${
+      matched.length
+        ? `<div class="ds-test-result__meta">配置的响应字段命中 ${matched.length} 个：${escapeHtml(matched.join('、'))}${
+            extraCount ? `（返回另有 ${extraCount} 个未配置字段）` : ''
+          }</div>`
+        : ''
+    }${table}${
+      preview ? `<pre class="ds-test-payload">${escapeHtml(preview)}</pre>` : ''
+    }`;
+  }
+
+  function closeDsTestModal() {
+    document.getElementById('dsTestModal')?.classList.remove('open');
+    dsTestContext = null;
+  }
+
+  async function openDsTestModal({ ds = null, draftPayload = null } = {}) {
+    await loadDsApiCatalogs();
+    dsTestContext = { ds, draftPayload };
+    let extra = {};
+    if (draftPayload?.extra) {
+      try { extra = JSON.parse(draftPayload.extra); } catch (_) { extra = {}; }
+    } else {
+      extra = parseDsExtra(ds || {});
+    }
+    const params = getDsRequestParamsForTest(ds, extra);
+    const values = defaultDsTestValues(ds, extra);
+    const title = document.getElementById('dsTestModalTitle');
+    const name = ds?.name || draftPayload?.name || '';
+    if (title) title.textContent = name ? ('测试接口 · ' + name) : '测试接口';
+    renderDsTestParams(params, values);
+    renderDsTestOutcome('', '', null);
+    document.getElementById('dsTestModal')?.classList.add('open');
+  }
+
+  async function runDsInterfaceTest() {
+    if (!dsTestContext) return;
+    const missing = [];
+    document.querySelectorAll('#dsTestParams [data-test-param][data-required="1"]').forEach((el) => {
+      if (!(el.value || '').trim()) missing.push(el.dataset.testParam);
+    });
+    if (missing.length) {
+      renderDsTestOutcome('error', '请填写必填参数：' + missing.join('、'), null);
+      return;
+    }
+    const params = readDsTestParams();
+    const btn = document.getElementById('runDsTestBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '测试中...'; }
+    renderDsTestOutcome('pending', '正在按参数调用接口...', null);
+    try {
+      let result;
+      if (dsTestContext.ds?.id && !dsTestContext.draftPayload) {
+        result = await datasourceApi('/' + dsTestContext.ds.id + '/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ params, max_rows: 5 }),
+        });
+        await loadDataSourcesFromApi();
+      } else {
+        const payload = dsTestContext.draftPayload || collectDsPayload();
+        result = await datasourceApi('/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...payload, params }),
+        });
+        markSaveReady('saveDsBtn', true);
+        showAddDsTest('ok', result.message || '测试通过，可以保存该接口');
+      }
+      renderDsTestOutcome('ok', result.message || '测试通过', result);
+      showAppToast(result.message || '测试通过', 'ok');
+    } catch (error) {
+      if (dsTestContext.ds?.id && !dsTestContext.draftPayload) {
+        await loadDataSourcesFromApi();
+      } else {
+        markSaveReady('saveDsBtn', false);
+        showAddDsTest('error', '测试不通过：' + (error.message || error));
+      }
+      renderDsTestOutcome('error', error.message || String(error), error.result || null);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '发起测试'; }
+    }
+  }
+
   function setAddDsModalMode(mode) {
     const title = document.getElementById('addDsModalTitle');
     const subtitle = document.getElementById('addDsModalSubtitle');
     if (mode === 'edit') {
       if (title) title.textContent = '编辑数据源';
-      if (subtitle) subtitle.textContent = '修改连接信息后可测试并保存';
+      if (subtitle) subtitle.textContent = '修改接入信息后可测试并保存';
     } else {
       if (title) title.textContent = '添加数据源';
-      if (subtitle) subtitle.textContent = '保存连接信息，供查询与流水线使用';
+      if (subtitle) subtitle.textContent = '配置 HTTP / CLI / 数据库接入，供对话查询使用';
     }
   }
 
-  function openAddDs() {
+  async function openAddDs() {
     editingDsId = null;
+    await loadDsApiCatalogs();
     resetAddDsForm();
     setAddDsModalMode('add');
     showAddDsTest('', '');
@@ -1982,9 +3481,10 @@ export function initApp() {
     addDsModal?.classList.add('open');
   }
 
-  function openEditDs(ds) {
+  async function openEditDs(ds) {
     if (!ds) return;
     editingDsId = ds.id;
+    await loadDsApiCatalogs();
     fillDsForm(ds);
     setAddDsModalMode('edit');
     showAddDsTest('', '');
@@ -2050,13 +3550,10 @@ export function initApp() {
       }
       platformModels = mapCatalogToPlatformModels(data);
       platformModels.forEach((m) => { m.active = m.id === activeModelId; });
-      // If user has no usable personal model, auto-select first platform model
-      const personalOk = models.some((m) => m.id === activeModelId && m.apiKey);
       const platformOk = platformModels.some((m) => m.id === activeModelId);
-      if ((!activeModelId || (!personalOk && !platformOk)) && platformModels.length) {
+      if ((!activeModelId || !platformOk) && platformModels.length) {
         activeModelId = platformModels[0].id;
         platformModels.forEach((m) => { m.active = m.id === activeModelId; });
-        models.forEach((m) => { m.active = false; });
         localStorage.setItem('active_model_id', activeModelId);
       }
       updateCurrentModelLabel();
@@ -2067,117 +3564,62 @@ export function initApp() {
     }
   }
 
-  function renderModelList() {
-    if (!modelListEl) return;
-    if (!models.length && !platformModels.length) {
-      modelListEl.innerHTML = `
-        <div class="model-empty">
-          <div class="model-empty-icon">
-            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="3"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14M4.93 4.93a10 10 0 0 0 0 14.14"/></svg>
-          </div>
-          <h4>还没有可用模型</h4>
-          <p>管理员可在「Gateway 管理」配置平台模型；你也可以点击下方「添加模型」使用自己的 API Key。</p>
-        </div>`;
-      return;
-    }
-    modelListEl.innerHTML = '';
-    if (platformModels.length) {
-      const head = document.createElement('div');
-      head.className = 'skill-category-label';
-      head.textContent = '平台模型（管理员已配置，无需填写 Key）';
-      modelListEl.appendChild(head);
-      platformModels.forEach((model) => {
-        const isActive = model.id === activeModelId;
-        const card = document.createElement('div');
-        card.className = 'model-card connected' + (isActive ? ' active-model' : '');
-        card.innerHTML = `
-          <div class="model-card-header">
-            <div class="model-card-left">
-              <span class="model-provider-badge provider-custom">${escapeHtml(model.providerName || '平台')}</span>
-              <span class="model-card-name">${escapeHtml(model.displayName || model.name)}</span>
-            </div>
-            <div class="model-card-actions">
-              <button class="model-activate-btn ${isActive ? 'is-active' : ''}" data-action="activate-platform" data-id="${escapeHtml(model.id)}" ${isActive ? 'disabled' : ''}>
-                <span class="activate-indicator">${isActive ? '✓' : ''}</span>
-                ${isActive ? '当前模型' : '设为当前'}
-              </button>
-            </div>
-          </div>
-          <div class="model-info-row">
-            <span class="model-connection-status connected">
-              <span class="status-dot-sm status-ok"></span>
-              平台托管
-            </span>
-            <span class="model-info-divider"></span>
-            <span class="model-info-item">${model.kind === 'route' ? '路由' : '逻辑模型'} <b>${escapeHtml(model.name)}</b></span>
-            <span class="model-info-divider"></span>
-            <span class="model-info-item">Key <b class="secret-status is-set">服务端</b></span>
-          </div>
-          <div class="model-card-bottom">
-            <div class="model-base-url"><span class="endpoint-label">说明</span>${escapeHtml(model.description || '由管理员在 Gateway 管理中维护')}</div>
-            <div class="model-secondary-actions">
-              <button class="model-test-btn" data-action="test-platform" data-id="${escapeHtml(model.id)}">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 6 9 17l-5-5"/></svg>
-                测试连接
-              </button>
-            </div>
-          </div>
-          <div class="test-result" hidden></div>`;
-        modelListEl.appendChild(card);
-      });
-    }
-    if (models.length) {
-      const head2 = document.createElement('div');
-      head2.className = 'skill-category-label';
-      head2.style.marginTop = '14px';
-      head2.textContent = '我的模型（需自行填写 API Key）';
-      modelListEl.appendChild(head2);
-    }
-    models.forEach((model) => {
+  function appendPlatformModelSection(kind, title, hint, items) {
+    if (!modelListEl || !items.length) return;
+    const group = document.createElement('section');
+    group.className = 'model-group model-group--' + kind;
+    group.innerHTML = `
+      <div class="model-group-head">
+        <span class="model-group-title">${escapeHtml(title)}</span>
+        ${hint ? `<span class="model-group-hint">${escapeHtml(hint)}</span>` : ''}
+      </div>`;
+    items.forEach((model) => {
       const isActive = model.id === activeModelId;
+      const isRoute = model.kind === 'route';
+      const titleText = isRoute ? (model.name || model.displayName) : (model.displayName || model.name);
+      const desc = isRoute
+        ? (model.description || '')
+        : (model.providerName && model.providerName !== '平台 Gateway' ? model.providerName.replace(/^平台\s*·\s*/, '') : '');
       const card = document.createElement('div');
-      const statusClass = model.status === 'connected' ? 'connected' : model.status === 'error' ? 'error' : '';
-      card.className = 'model-card ' + statusClass + (isActive ? ' active-model' : '');
-      const keyStatus = model.apiKey ? '已配置' : '未配置';
-      const statusText = model.status === 'connected' ? '已连接' : model.status === 'error' ? '连接失败' : '待测试';
+      card.className = 'model-card model-card--' + (isRoute ? 'route' : 'logical') + (isActive ? ' active-model' : '');
       card.innerHTML = `
         <div class="model-card-header">
           <div class="model-card-left">
-            <span class="model-provider-badge ${getProviderCssClass(model.provider)}">${escapeHtml(model.providerName)}</span>
-            <span class="model-card-name">${escapeHtml(model.displayName || model.name)}</span>
+            <span class="model-kind-badge ${isRoute ? 'is-route' : 'is-logical'}">${isRoute ? '路由' : '逻辑模型'}</span>
+            <div class="model-card-copy">
+              <span class="model-card-name">${escapeHtml(titleText)}</span>
+              ${desc ? `<span class="model-card-desc">${escapeHtml(desc)}</span>` : ''}
+            </div>
           </div>
           <div class="model-card-actions">
-            <button class="model-activate-btn ${isActive ? 'is-active' : ''}" data-action="activate" data-id="${escapeHtml(model.id)}" ${isActive ? 'disabled' : ''}>
+            <button class="model-test-btn" data-action="test-platform" data-id="${escapeHtml(model.id)}" type="button">测试</button>
+            <button class="model-activate-btn ${isActive ? 'is-active' : ''}" data-action="activate-platform" data-id="${escapeHtml(model.id)}" type="button" ${isActive ? 'disabled' : ''}>
               <span class="activate-indicator">${isActive ? '✓' : ''}</span>
-              ${isActive ? '当前模型' : '设为当前'}
-            </button>
-          </div>
-        </div>
-        <div class="model-info-row">
-          <span class="model-connection-status ${model.status}">
-            <span class="status-dot-sm ${model.status === 'connected' ? 'status-ok' : model.status === 'error' ? 'status-error' : 'status-pending'}"></span>
-            ${statusText}
-          </span>
-          <span class="model-info-divider"></span>
-          <span class="model-info-item">模型 <b>${escapeHtml(model.name)}</b></span>
-          <span class="model-info-divider"></span>
-          <span class="model-info-item">Key <b class="secret-status ${model.apiKey ? 'is-set' : ''}">${keyStatus}</b></span>
-        </div>
-        <div class="model-card-bottom">
-          <div class="model-base-url"><span class="endpoint-label">API</span>${escapeHtml(model.baseUrl || '-')}</div>
-          <div class="model-secondary-actions">
-            <button class="model-test-btn" data-action="test" data-id="${escapeHtml(model.id)}">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 6 9 17l-5-5"/></svg>
-              测试连接
-            </button>
-            <button class="model-delete-btn" data-action="delete" data-id="${escapeHtml(model.id)}" title="删除模型">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="m19 6-1 14H6L5 6"/><path d="M9 6V4h6v2"/></svg>
+              ${isActive ? '当前' : '选用'}
             </button>
           </div>
         </div>
         <div class="test-result" hidden></div>`;
-      modelListEl.appendChild(card);
+      group.appendChild(card);
     });
+    modelListEl.appendChild(group);
+  }
+
+  function renderModelList() {
+    if (!modelListEl) return;
+    const routes = (platformModels || []).filter((item) => item.kind === 'route');
+    const models = (platformModels || []).filter((item) => item.kind === 'model');
+    if (!routes.length && !models.length) {
+      modelListEl.innerHTML = `
+        <div class="model-empty">
+          <h4>还没有已生效的平台模型</h4>
+          <p>请管理员在 Gateway 中启用逻辑模型和路由策略后再刷新。</p>
+        </div>`;
+      return;
+    }
+    modelListEl.innerHTML = '';
+    appendPlatformModelSection('route', '路由策略', '失败时按顺序切换到下一个模型', routes);
+    appendPlatformModelSection('logical', '逻辑模型', '直接对接指定厂商，不走路由兜底', models);
   }
 
 
@@ -2265,40 +3707,81 @@ export function initApp() {
     initOverview();
   }
 
-  function renderDataSourceList() {
-    if (!dsListEl) return;
+  function renderDataSourceList(options = {}) {
+    const listEl = getDsListEl();
+    if (!listEl) return;
+    const highlightId = options.highlightId != null ? String(options.highlightId) : '';
     const search = (document.getElementById('dsSearchInput')?.value || '').toLowerCase();
     const typeFilter = document.getElementById('dsTypeFilter')?.value || '';
+    const tagFilter = document.getElementById('dsTagFilter')?.value || '';
+    fillTagFilter('dsTagFilter', (dataSources || []).flatMap((ds) => dsTagsOf(ds)));
+    if (tagFilter) {
+      const select = document.getElementById('dsTagFilter');
+      if (select) select.value = tagFilter;
+    }
     const list = dataSources.filter((ds) => {
-      const hitSearch = !search || (ds.name || '').toLowerCase().includes(search) || (ds.host || '').toLowerCase().includes(search);
-      const hitType = !typeFilter || ds.type === typeFilter;
-      return hitSearch && hitType;
+      const extra = parseDsExtra(ds);
+      const tags = dsTagsOf(ds);
+      const hay = [ds.name, ds.host, ds.database, extra.catalog, tags.join(' ')].join(' ').toLowerCase();
+      const hitSearch = !search || hay.includes(search);
+      const hitType = !typeFilter || ds.type === typeFilter || (typeFilter === 'api' && isApiDs(ds)) || (typeFilter === 'cli' && isCliDs(ds));
+      const hitTag = !tagFilter || tags.some((tag) => tag === tagFilter);
+      return hitSearch && hitType && hitTag;
     });
     if (!list.length) {
-      dsListEl.innerHTML = '<div class="ds-empty">暂无数据源，点击上方「添加数据源」开始配置</div>';
+      listEl.innerHTML = '<div class="ds-empty">暂无数据源，点击上方「添加数据源」开始配置</div>';
       return;
     }
-    dsListEl.innerHTML = '';
+    listEl.innerHTML = '';
     list.forEach((ds) => {
+      const api = isApiDs(ds);
+      const cli = isCliDs(ds);
+      const extra = parseDsExtra(ds);
+      const catalog = extra.catalog || ds.database || '';
+      const typeLabel = api ? 'HTTP API' : (cli ? 'CLI' : String(ds.type || '').toUpperCase());
+      const metaLine = api
+        ? `<span class="ds-host-info">${escapeHtml(ds.host || '-')}</span>`
+        : cli
+          ? `<span class="ds-host-info">${escapeHtml(extra.command || ds.host || '-')}</span>`
+        : `<span class="ds-host-info">${escapeHtml(ds.host)}:${escapeHtml(ds.port || '')}</span>`;
+      const infoLine = api
+        ? `<span>目录：${escapeHtml(catalog || '-')}</span><span>方法：POST JSON</span><span>权限：仅查询</span>`
+        : cli
+          ? `<span>参数：${escapeHtml(Array.isArray(extra.args) ? extra.args.join(' ') : (extra.args || '-'))}</span><span>超时：${escapeHtml(String(extra.timeout || 60))}s</span><span>权限：仅查询</span>`
+        : `<span>库：${escapeHtml(ds.database || '-')}</span><span>用户：${escapeHtml(ds.username || ds.user || '-')}</span><span>权限：${isDsQueryOnly(ds) ? '仅查询（禁止写入）' : '允许写入'}</span>`;
+      const tags = dsTagsOf(ds);
+      const tagLine = tags.length
+        ? `<div class="ds-tag-row">${tags.map((tag) => `<span class="data-tag">${escapeHtml(tag)}</span>`).join('')}</div>`
+        : '';
+      const permBtn = (api || cli) ? '' : `
+            <button class="ds-action-btn ds-action-perm ${isDsQueryOnly(ds) ? 'is-active' : ''}" type="button" data-ds-action="toggle-query-only" data-id="${ds.id}" title="${isDsQueryOnly(ds) ? '当前为仅查询，点击可允许写入' : '点击开启仅查询，后续禁止写入'}">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+              <span>${isDsQueryOnly(ds) ? '仅查询·开' : '仅查询·关'}</span>
+            </button>`;
       const card = document.createElement('div');
-      card.className = 'ds-card ' + (ds.status === 'connected' ? 'connected' : ds.status === 'error' ? 'error' : '');
+      const isHighlight = highlightId && String(ds.id) === highlightId;
+      card.className = 'ds-card ' + (ds.status === 'connected' ? 'connected' : ds.status === 'error' ? 'error' : '') + (isHighlight ? ' is-new' : '');
+      card.dataset.id = String(ds.id);
       card.innerHTML = `
         <div class="ds-card-header">
           <div class="ds-card-left">
-            <span class="ds-type-badge ds-type-${escapeHtml(ds.type || 'default')}">${escapeHtml((ds.type || '').toUpperCase())}</span>
+            <span class="ds-type-badge ds-type-${escapeHtml(api ? 'api' : (cli ? 'cli' : (ds.type || 'default')))}">${escapeHtml(typeLabel)}</span>
             <span class="ds-card-name">${escapeHtml(ds.name)}</span>
-            <span class="ds-perm-badge ${isDsQueryOnly(ds) ? 'query-only' : 'writable'}">${isDsQueryOnly(ds) ? '仅查询' : '可写入'}</span>
+            <span class="ds-perm-badge ${api || cli || isDsQueryOnly(ds) ? 'query-only' : 'writable'}">${api || cli || isDsQueryOnly(ds) ? '仅查询' : '可写入'}</span>
           </div>
           <div class="ds-card-actions">
+            <button class="ds-action-btn" type="button" data-ds-action="toggle-online" data-id="${ds.id}" title="上线后仅本人可用">
+              <span>${isDatasourceOnline(ds.id) ? '下线' : '上线'}</span>
+            </button>
+            <button class="ds-action-btn" type="button" data-ds-action="publish" data-id="${ds.id}" title="发布到市场需管理员审批">
+              <span>发布</span>
+            </button>
             <button class="ds-action-btn ds-action-edit" type="button" data-ds-action="edit" data-id="${ds.id}" title="编辑">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
               <span>编辑</span>
             </button>
-            <button class="ds-action-btn ds-action-perm ${isDsQueryOnly(ds) ? 'is-active' : ''}" type="button" data-ds-action="toggle-query-only" data-id="${ds.id}" title="${isDsQueryOnly(ds) ? '当前为仅查询，点击可允许写入' : '点击开启仅查询，后续禁止写入'}">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-              <span>${isDsQueryOnly(ds) ? '仅查询·开' : '仅查询·关'}</span>
-            </button>
-            <button class="ds-action-btn ds-action-test" type="button" data-ds-action="test" data-id="${ds.id}" title="测试连接">
+            ${permBtn}
+            <button class="ds-action-btn ds-action-test" type="button" data-ds-action="test" data-id="${ds.id}" title="${cli ? '执行 CLI 测试' : '传入参数测试接口'}">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v4"/><path d="M12 18v4"/><path d="M4.93 4.93l2.83 2.83"/><path d="M16.24 16.24l2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/><path d="M4.93 19.07l2.83-2.83"/><path d="M16.24 7.76l2.83-2.83"/></svg>
               <span>测试</span>
             </button>
@@ -2309,15 +3792,20 @@ export function initApp() {
           </div>
         </div>
         <div class="ds-status-row">
-          <span class="ds-host-info">${escapeHtml(ds.host)}:${escapeHtml(ds.port || '')}</span>
+          ${metaLine}
           <span class="${ds.status === 'connected' ? 'ds-status-ok' : ds.status === 'error' ? 'ds-status-error' : 'ds-status-idle'}">${ds.status === 'connected' ? '已连接' : ds.status === 'error' ? '失败' : '未测试'}</span>
+          ${lifecycleBadgeHtml('datasource', ds.id, isDatasourceOnline(ds.id))}
         </div>
         <div class="ds-info-row">
-          <span>库：${escapeHtml(ds.database || '-')}</span>
-          <span>用户：${escapeHtml(ds.username || ds.user || '-')}</span>
-          <span>权限：${isDsQueryOnly(ds) ? '仅查询（禁止写入）' : '允许写入'}</span>
-        </div>`;
-      dsListEl.appendChild(card);
+          ${infoLine}
+        </div>
+        ${tagLine}`;
+      listEl.appendChild(card);
+      if (isHighlight) {
+        requestAnimationFrame(() => {
+          card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        });
+      }
     });
   }
 
@@ -2327,6 +3815,7 @@ export function initApp() {
     return {
       name: '',
       description: '',
+      tags: [],
       chunk_mode: 'recursive',
       chunk_size: 500,
       chunk_overlap: 50,
@@ -2484,6 +3973,9 @@ export function initApp() {
         <input class="form-input" id="${id('kbName')}" value="${escapeHtml(config.name || '')}" placeholder="如：产品文档库">
         <label class="form-label" for="${id('kbDescription')}">描述 <span class="form-label-optional">(可选)</span></label>
         <textarea class="form-textarea kb-desc-input" id="${id('kbDescription')}" rows="2" placeholder="简要说明知识库用途">${escapeHtml(config.description || '')}</textarea>
+        <label class="form-label" for="${id('kbTags')}">数据标签 <span class="form-label-optional">(可选)</span></label>
+        <input class="form-input" id="${id('kbTags')}" value="${escapeHtml(normalizeDataTags(config.tags).join(', '))}" placeholder="逗号分隔，如：成本, 合同">
+        <p class="kb-config-inline-hint">供 Agent 数据标签选择与匹配。</p>
       </div>` : '';
 
     const credentialsSection = showCredentials ? `
@@ -2603,6 +4095,7 @@ export function initApp() {
     if (includeBasic) {
       payload.name = fieldValue('kbName');
       payload.description = fieldValue('kbDescription');
+      payload.tags = normalizeDataTags(fieldValue('kbTags'));
     }
     return payload;
   }
@@ -2645,6 +4138,7 @@ export function initApp() {
       apiKey: config.apiKey || '',
       datasetId: config.datasetId || '',
       headers: config.headers || '',
+      tags: normalizeDataTags(config.tags),
     };
     return `
       <div class="kb-config-stack">
@@ -2679,6 +4173,9 @@ export function initApp() {
           </div>
           <label class="form-label" for="modalApiHeaders">请求 Header <span class="form-label-optional">(JSON，可选)</span></label>
           <textarea class="form-textarea" id="modalApiHeaders" rows="2" placeholder='{"X-Tenant-Id":"tenant-001"}'>${escapeHtml(value.headers)}</textarea>
+          <label class="form-label" for="modalApiTags">数据标签 <span class="form-label-optional">(可选)</span></label>
+          <input class="form-input" id="modalApiTags" value="${escapeHtml(normalizeDataTags(value.tags).join(', '))}" placeholder="逗号分隔，如：成本, 合同">
+          <p class="kb-config-inline-hint">供 Agent 数据标签选择与匹配。</p>
         </div>
       </div>`;
   }
@@ -2691,6 +4188,7 @@ export function initApp() {
       apiKey: document.getElementById('modalApiKey')?.value.trim() || '',
       datasetId: getFieldValue('modalApiDatasetId'),
       headers: document.getElementById('modalApiHeaders')?.value.trim() || '',
+      tags: normalizeDataTags(getFieldValue('modalApiTags')),
     };
   }
 
@@ -3397,22 +4895,23 @@ export function initApp() {
   function updateChatDataSourceOptions() {
     const list = document.getElementById('chatDsPickerList');
     if (!list) return;
-    const permittedIds = getPermittedChatDataSourceIds();
+    const onlineSources = (dataSources || []).filter((ds) => isDatasourceOnline(ds.id));
+    const permittedIds = getPermittedChatDataSourceIds().filter((id) => isDatasourceOnline(id));
     let selected = loadStoredChatDataSourceIds().filter((id) => permittedIds.includes(id));
     if (!selected.length && permittedIds.length) {
       selected = permittedIds.slice();
     }
     const selectedSet = new Set(selected);
-    if (!dataSources.length) {
-      list.innerHTML = '<div class="chat-kb-picker-empty">暂无数据源权限</div>';
+    if (!onlineSources.length) {
+      list.innerHTML = '<div class="chat-kb-picker-empty">暂无已上线数据源</div>';
       saveSelectedChatDataSourceIds([]);
       syncChatDsPickerButton([]);
       return;
     }
-    list.innerHTML = dataSources.map((ds) => `
+    list.innerHTML = onlineSources.map((ds) => `
       <label class="chat-kb-picker-item">
         <input type="checkbox" data-ds-id="${ds.id}"${selectedSet.has(Number(ds.id)) ? ' checked' : ''}>
-        <span>${escapeHtml(ds.name)} <small style="color:var(--text-muted)">(${escapeHtml(ds.type)} · ${isDsQueryOnly(ds) ? '仅查询' : '可写入'})</small></span>
+        <span>${escapeHtml(ds.name)} <small style="color:var(--text-muted)">(${escapeHtml(isApiDs(ds) ? 'HTTP接口' : ds.type)} · ${isApiDs(ds) || isDsQueryOnly(ds) ? '仅查询' : '可写入'})</small></span>
       </label>`).join('');
     const ids = getSelectedChatDataSourceIds();
     saveSelectedChatDataSourceIds(ids);
@@ -4165,6 +5664,8 @@ export function initApp() {
     if (title) title.textContent = item ? '修改 MCP 服务器' : '添加 MCP 服务器';
     if (name) name.value = item?.name || '';
     if (description) description.value = item?.description || '';
+    mcpDraftTags = normalizeDataTags(item?.tags);
+    paintMcpTags();
     if (jsonEditor) jsonEditor.value = JSON.stringify(normalizeLegacyMcpConfig(item), null, 2);
     const enabledValue = item?.enabled === false ? 'false' : 'true';
     const radio = document.querySelector(`#addMcpModal input[name="mcpEnabled"][value="${enabledValue}"]`);
@@ -4257,6 +5758,7 @@ export function initApp() {
       id: existing?.id || 'mcp_' + Date.now(),
       name,
       description,
+      tags: normalizeDataTags(mcpDraftTags),
       mcpJson,
       enabled,
       connectionStatus: 'connected',
@@ -4269,6 +5771,7 @@ export function initApp() {
       mcpConfigs.push(value);
     }
     persistMcpData();
+    rememberDataTags(value.tags);
     closeMcpModal();
     initMcpPanel();
     initOverview();
@@ -4287,20 +5790,28 @@ export function initApp() {
       list.innerHTML = '<div class="doc-empty-hint">暂无 MCP，可自行添加或从下方市场安装。</div>';
       return;
     }
-    list.innerHTML = mcpConfigs.map((item) => `
+    list.innerHTML = mcpConfigs.map((item) => {
+      const online = item.enabled !== false;
+      return `
       <div class="integration-row">
         <div class="integration-main">
           <strong>${escapeHtml(item.name)}</strong>
           <span>${escapeHtml(item.description || item.endpoint || '市场安装')}</span>
+          ${normalizeDataTags(item.tags).length
+            ? `<div class="ds-tag-row">${normalizeDataTags(item.tags).map((tag) => `<span class="data-tag">${escapeHtml(tag)}</span>`).join('')}</div>`
+            : ''}
+          ${lifecycleBadgeHtml('mcp', item.id, online)}
         </div>
         <span class="connection-badge ${item.connectionStatus === 'connected' ? 'connected' : ''}">${item.connectionStatus === 'connected' ? '连接通过' : '未校验'}</span>
-        <span class="integration-status ${item.enabled === false ? 'offline' : 'online'}">${item.enabled === false ? '失效' : '生效'}</span>
+        <span class="integration-status ${online ? 'online' : 'offline'}">${online ? '已上线' : '未上线'}</span>
         <div class="integration-actions">
-          <button data-mcp-action="toggle" data-id="${escapeHtml(item.id)}">${item.enabled === false ? '设为生效' : '设为失效'}</button>
+          <button data-mcp-action="toggle" data-id="${escapeHtml(item.id)}">${online ? '下线' : '上线'}</button>
+          <button data-mcp-action="publish" data-id="${escapeHtml(item.id)}">发布</button>
           <button data-mcp-action="edit" data-id="${escapeHtml(item.id)}">修改</button>
           <button class="danger" data-mcp-action="delete" data-id="${escapeHtml(item.id)}">删除</button>
         </div>
-      </div>`).join('');
+      </div>`;
+    }).join('');
   }
 
   function appendCustomMcpMarketCards() {
@@ -4324,10 +5835,12 @@ export function initApp() {
 
   function renderMcpMarket() {
     appendCustomMcpMarketCards();
+    renderSharedCatalogCards('mcpMarketGrid', 'mcp', 'btn-install-shared-mcp');
     const panel = document.getElementById('panel-mcp');
     const role = document.getElementById('mcpRoleMode')?.value || 'user';
     panel?.querySelectorAll('.market-admin-only').forEach((el) => { el.hidden = role !== 'admin'; });
     document.querySelectorAll('#mcpMarketGrid .mcp-market-card').forEach((card, index) => {
+      if (card.dataset.sharedMarket === '1') return;
       const install = card.querySelector('.btn-install-mcp');
       const id = card.dataset.marketId || install?.dataset.mcp || ('mcp_' + index);
       card.dataset.marketId = id;
@@ -4360,6 +5873,181 @@ export function initApp() {
   function initMcpPanel() {
     renderMcpList();
     renderMcpMarket();
+    refreshSharedMarketCatalog('mcp').then(() => renderMcpMarket()).catch(() => {});
+  }
+
+  // ===== Shared market publish / catalog / approval =====
+  const MARKET_TYPE_LABELS = {
+    skill: 'Skill',
+    mcp: 'MCP',
+    agent: 'Agent',
+    datasource: '数据源',
+  };
+  let myMarketListings = [];
+  const sharedMarketCatalog = {
+    skill: [],
+    mcp: [],
+    agent: [],
+    datasource: [],
+  };
+  const RESOURCE_TYPES_FOR_MARKET = ['skill', 'mcp', 'agent', 'datasource'];
+
+  function loadDsOnlineMap() {
+    try {
+      const raw = JSON.parse(localStorage.getItem('datasource_online_map') || '{}');
+      return raw && typeof raw === 'object' ? raw : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function saveDsOnlineMap(map) {
+    localStorage.setItem('datasource_online_map', JSON.stringify(map || {}));
+  }
+
+  function isDatasourceOnline(dsId) {
+    const map = loadDsOnlineMap();
+    const key = String(dsId);
+    if (Object.prototype.hasOwnProperty.call(map, key)) return map[key] !== false;
+    return true;
+  }
+
+  function setDatasourceOnline(dsId, online) {
+    const map = loadDsOnlineMap();
+    map[String(dsId)] = Boolean(online);
+    saveDsOnlineMap(map);
+  }
+
+  async function marketApi(path, options = {}) {
+    const res = await apiFetch('/api/market' + path, options);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const detail = typeof data.detail === 'string' ? data.detail : (data.detail ? JSON.stringify(data.detail) : '');
+      throw new Error(detail || ('请求失败 ' + res.status));
+    }
+    return data;
+  }
+
+  async function refreshMyMarketListings() {
+    try {
+      myMarketListings = await marketApi('/listings?mine=1');
+      if (!Array.isArray(myMarketListings)) myMarketListings = [];
+    } catch (_) {
+      myMarketListings = [];
+    }
+    return myMarketListings;
+  }
+
+  async function refreshSharedMarketCatalog(type) {
+    const q = type ? ('?type=' + encodeURIComponent(type)) : '';
+    const rows = await marketApi('/catalog' + q);
+    const list = Array.isArray(rows) ? rows : [];
+    if (type) {
+      sharedMarketCatalog[type] = list;
+    } else {
+      RESOURCE_TYPES_FOR_MARKET.forEach((t) => {
+        sharedMarketCatalog[t] = list.filter((item) => item.resource_type === t);
+      });
+    }
+    return list;
+  }
+
+  function findMyListing(resourceType, sourceId) {
+    return (myMarketListings || []).find(
+      (item) => item.resource_type === resourceType && String(item.source_id) === String(sourceId)
+    ) || null;
+  }
+
+  function lifecycleBadgeHtml(resourceType, sourceId, enabledOnline) {
+    const listing = findMyListing(resourceType, sourceId);
+    const parts = [];
+    if (enabledOnline) {
+      parts.push('<span class="lifecycle-badge is-online">已上线</span>');
+    } else {
+      parts.push('<span class="lifecycle-badge is-draft">未上线</span>');
+    }
+    if (listing) {
+      const st = listing.publish_status;
+      if (st === 'pending_approval') parts.push('<span class="lifecycle-badge is-pending">待审批</span>');
+      else if (st === 'approved') parts.push('<span class="lifecycle-badge is-market">已上市场</span>');
+      else if (st === 'rejected') parts.push('<span class="lifecycle-badge is-rejected">已驳回</span>');
+      else if (st === 'market_offline') parts.push('<span class="lifecycle-badge is-offline">市场下线</span>');
+    }
+    return `<div class="lifecycle-badges">${parts.join('')}</div>`;
+  }
+
+  async function publishToMarket({ resourceType, sourceId, name, description, payload, tags, version }) {
+    const row = await marketApi('/publish', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        resource_type: resourceType,
+        source_id: String(sourceId),
+        name,
+        description: description || '',
+        version: version || '1.0',
+        payload: payload || {},
+        tags: tags || [],
+      }),
+    });
+    await refreshMyMarketListings();
+    return row;
+  }
+
+  async function installFromMarket(listingId) {
+    const result = await marketApi('/' + listingId + '/install', { method: 'POST' });
+    await hydrateWorkspaceFromServer();
+    applyWorkspaceToMemory();
+    if (result.resource_type === 'datasource') {
+      await loadDataSourcesFromApi();
+    }
+    return result;
+  }
+
+  function renderSharedCatalogCards(gridId, resourceType, installClass) {
+    const grid = document.getElementById(gridId);
+    if (!grid) return;
+    grid.querySelectorAll('[data-shared-market="1"]').forEach((node) => node.remove());
+    const installedKeys = new Set();
+    if (resourceType === 'skill') {
+      (skillConfigs || []).forEach((item) => {
+        if (item.marketListingId) installedKeys.add(String(item.marketListingId));
+        if (item.marketId) installedKeys.add(String(item.marketId));
+      });
+    } else if (resourceType === 'mcp') {
+      (mcpConfigs || []).forEach((item) => {
+        if (item.marketListingId) installedKeys.add(String(item.marketListingId));
+        if (item.marketId) installedKeys.add(String(item.marketId));
+      });
+    } else if (resourceType === 'agent') {
+      (agentConfigs || []).forEach((item) => {
+        if (item.marketListingId) installedKeys.add(String(item.marketListingId));
+      });
+    }
+    (sharedMarketCatalog[resourceType] || []).forEach((item) => {
+      const key = 'market_' + item.id;
+      const card = document.createElement('div');
+      card.className = resourceType === 'mcp' ? 'mcp-market-card' : 'skill-market-card';
+      card.dataset.sharedMarket = '1';
+      card.dataset.listingId = String(item.id);
+      const tags = (item.tags || []).map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join('');
+      const installed = installedKeys.has(key);
+      card.innerHTML = `
+        <div class="${resourceType === 'mcp' ? 'mcp-market-icon' : 'skill-market-header'}">${
+          resourceType === 'mcp'
+            ? '📦'
+            : `<span class="skill-market-icon">🛒</span><span class="skill-market-name">${escapeHtml(item.name)}</span>`
+        }</div>
+        ${resourceType === 'mcp' ? `<div class="mcp-market-name">${escapeHtml(item.name)}</div>` : ''}
+        <div class="${resourceType === 'mcp' ? 'mcp-market-desc' : 'skill-market-desc'}">${escapeHtml(item.description || '市场共享资源')}</div>
+        <div class="${resourceType === 'mcp' ? 'mcp-market-tags' : 'skill-market-tags'}">
+          <span class="tag market-type-tag market-type-${escapeHtml(item.resource_type)}">${escapeHtml(MARKET_TYPE_LABELS[item.resource_type] || item.resource_type)}</span>
+          ${tags}
+        </div>
+        <div class="skill-market-meta">v${escapeHtml(item.version || '1.0')} · ${escapeHtml(item.owner_username || '用户')}</div>
+        <button class="${installClass}" data-listing-id="${item.id}" ${installed ? 'disabled' : ''}>${installed ? '已安装' : '安装'}</button>`;
+      grid.appendChild(card);
+    });
   }
 
   // ===== Skill management and market =====
@@ -4399,6 +6087,51 @@ export function initApp() {
   function closeSkillModal() {
     document.getElementById('addSkillModal')?.classList.remove('open');
     editingSkillId = null;
+  }
+
+  async function optimizeSkillPromptFromModal() {
+    const promptEl = document.getElementById('skillPrompt');
+    const draft = promptEl?.value.trim() || '';
+    if (draft.length < 8) {
+      showAppToast('请先在执行说明中简要描述问题或约束，再点 AI 优化', 'warn');
+      promptEl?.focus();
+      return;
+    }
+    const btn = document.getElementById('optimizeSkillPromptBtn');
+    const name = document.getElementById('skillName')?.value.trim() || '';
+    const description = document.getElementById('skillDescription')?.value.trim() || '';
+    if (btn) {
+      btn.disabled = true;
+      btn.classList.add('is-loading');
+      btn.textContent = '优化中…';
+    }
+    try {
+      const res = await apiFetch('/api/skills/optimize-prompt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, description, draft }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const detail = typeof data.detail === 'string' ? data.detail : (data.detail?.[0]?.msg || data.error);
+        throw new Error(detail || `优化失败 (${res.status})`);
+      }
+      const optimized = String(data.prompt || '').trim();
+      if (!optimized) throw new Error('未返回优化结果');
+      if (promptEl) {
+        promptEl.value = optimized;
+        promptEl.focus();
+      }
+      showAppToast('已用 AI 优化执行说明，请确认后保存', 'ok');
+    } catch (error) {
+      showAppToast(error.message || 'AI 优化失败', 'error');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.classList.remove('is-loading');
+        btn.textContent = 'AI 优化';
+      }
+    }
   }
 
   function saveSkillFromModal() {
@@ -4452,23 +6185,28 @@ export function initApp() {
       list.innerHTML = '<div class="doc-empty-hint">暂无 Skill，可自行创建或从下方市场安装。</div>';
       return;
     }
-    list.innerHTML = skillConfigs.map((item) => `
+    list.innerHTML = skillConfigs.map((item) => {
+      const online = item.enabled !== false;
+      return `
       <div class="integration-row">
         <div class="integration-main">
           <strong>${escapeHtml(item.name)}</strong>
           <span>${escapeHtml(item.description || item.prompt || '自定义Skill')}</span>
+          ${lifecycleBadgeHtml('skill', item.id, online)}
         </div>
-        <span class="integration-status ${item.enabled === false ? 'offline' : 'online'}">${item.enabled === false ? '已停用' : '已启用'}</span>
+        <span class="integration-status ${online ? 'online' : 'offline'}">${online ? '已上线' : '未上线'}</span>
         <div class="integration-actions">
-          <button data-skill-action="toggle" data-id="${escapeHtml(item.id)}">${item.enabled === false ? '启用' : '停用'}</button>
+          <button data-skill-action="toggle" data-id="${escapeHtml(item.id)}">${online ? '下线' : '上线'}</button>
+          <button data-skill-action="publish" data-id="${escapeHtml(item.id)}">发布</button>
           <button data-skill-action="edit" data-id="${escapeHtml(item.id)}">修改</button>
           <button class="danger" data-skill-action="delete" data-id="${escapeHtml(item.id)}">删除</button>
         </div>
-      </div>`).join('');
+      </div>`;
+    }).join('');
   }
 
   function appendCustomSkillMarketCards() {
-    const grid = document.querySelector('#panel-skill .skill-market-grid');
+    const grid = document.getElementById('skillMarketGrid') || document.querySelector('#panel-skill .skill-market-grid');
     if (!grid) return;
     grid.querySelectorAll('[data-custom-market="skill"]').forEach((node) => node.remove());
     customSkillMarket.forEach((item) => {
@@ -4477,7 +6215,7 @@ export function initApp() {
       card.dataset.customMarket = 'skill';
       card.dataset.marketId = item.id;
       card.innerHTML = `
-        <div class="skill-market-header"><span class="skill-market-icon">?? /span><span class="skill-market-name">${escapeHtml(item.name)}</span></div>
+        <div class="skill-market-header"><span class="skill-market-icon">📦</span><span class="skill-market-name">${escapeHtml(item.name)}</span></div>
         <div class="skill-market-desc">${escapeHtml(item.description || '管理员发布的 Skill')}</div>
         <div class="skill-market-tags"><span class="tag">${escapeHtml(item.category || '自定义')}</span></div>
         <div class="skill-market-meta">v${escapeHtml(item.version || '1.0')} · 作者：官方</div>
@@ -4488,10 +6226,12 @@ export function initApp() {
 
   function renderSkillMarket() {
     appendCustomSkillMarketCards();
+    renderSharedCatalogCards('skillMarketGrid', 'skill', 'btn-install-shared-skill');
     const panel = document.getElementById('panel-skill');
     const role = document.getElementById('skillRoleMode')?.value || 'user';
     panel?.querySelectorAll('.market-admin-only').forEach((el) => { el.hidden = role !== 'admin'; });
     document.querySelectorAll('#panel-skill .skill-market-card').forEach((card, index) => {
+      if (card.dataset.sharedMarket === '1') return;
       const install = card.querySelector('.btn-install-skill');
       const id = card.dataset.marketId || install?.dataset.skill || ('skill_' + index);
       card.dataset.marketId = id;
@@ -4534,10 +6274,12 @@ export function initApp() {
     if (changed) persistSkillData();
   }
 
-  function initSkillPanel() {
+  async function initSkillPanel() {
     ensureMarketSkillPrompts();
+    await refreshMyMarketListings();
     renderSkillList();
     renderSkillMarket();
+    refreshSharedMarketCatalog('skill').then(() => renderSkillMarket()).catch(() => {});
   }
 
   // ===== Agent management =====
@@ -4556,13 +6298,23 @@ export function initApp() {
     el.textContent = total ? `${selectedSize}/${total}` : '0';
   }
 
-  function renderAgentBindCheckboxes(containerId, items, selectedIds, valueKey, labelFn, countId) {
+  function jumpFromAgentModal(panelId) {
+    closeAgentModal();
+    if (typeof switchToPanel === 'function') switchToPanel(panelId);
+  }
+
+  function renderAgentBindCheckboxes(containerId, items, selectedIds, valueKey, labelFn, countId, emptyMeta) {
     const root = document.getElementById(containerId);
     if (!root) return;
     const selected = new Set((selectedIds || []).map(String));
     if (!items.length) {
-      root.innerHTML = '<div class="agent-bind-empty">暂无可用项，请先到对应面板配置</div>';
+      const hint = emptyMeta?.hint || '暂无可用项，请先到对应面板配置';
+      const panel = emptyMeta?.panel || '';
+      root.innerHTML = `<div class="agent-bind-empty"><span>${escapeHtml(hint)}</span>${
+        panel ? `<button type="button" class="agent-bind-jump" data-agent-jump="${escapeHtml(panel)}">去配置</button>` : ''
+      }</div>`;
       if (countId) syncAgentBindCount(containerId, countId, 0, 0);
+      root.querySelector('[data-agent-jump]')?.addEventListener('click', () => jumpFromAgentModal(panel));
       return;
     }
     root.innerHTML = items.map((item) => {
@@ -4588,36 +6340,100 @@ export function initApp() {
     return [...root.querySelectorAll('input[type="checkbox"]:checked')].map((el) => el.value);
   }
 
-  function fillAgentModalOptions(agent = null) {
-    const hint = document.getElementById('agentModelInheritHint');
-    if (hint) {
-      const active = getActiveModel();
-      hint.textContent = active
-        ? (`当前：${active.displayName || active.name}（随模型配置变更）`)
-        : '尚未设置当前模型，请先到「模型配置」添加并设为当前';
-      hint.classList.toggle('is-warn', !active);
+  function fillAgentModelSelect(agent = null) {
+    const select = document.getElementById('agentModelSelect');
+    const help = document.getElementById('agentModelHelp');
+    if (!select) return;
+    const current = getActiveModel();
+    const currentLabel = current
+      ? `沿用当前（${current.displayName || current.name}）`
+      : '沿用当前模型（尚未设置）';
+    const groups = listSelectableModels();
+    const selectedId = String(agent?.modelId || '');
+    const options = [`<option value="">${escapeHtml(currentLabel)}</option>`];
+    groups.forEach((group) => {
+      options.push(`<optgroup label="${escapeHtml(group.label)}">`);
+      group.items.forEach((item) => {
+        const label = item.displayName || item.name || item.id;
+        const extra = item.providerName || item.provider || '';
+        options.push(
+          `<option value="${escapeHtml(item.id)}">${escapeHtml(label)}${extra ? ` · ${escapeHtml(extra)}` : ''}</option>`
+        );
+      });
+      options.push('</optgroup>');
+    });
+    select.innerHTML = options.join('');
+    if (selectedId && getModelById(selectedId)) {
+      select.value = selectedId;
+    } else {
+      select.value = '';
     }
-    renderAgentBindCheckboxes('agentSkillBindList', skillConfigs || [], agent?.skillIds || [], 'id', (item) => item.name || item.id, 'agentSkillCount');
+    if (help) {
+      help.textContent = groups.length
+        ? '为该 Agent 指定对话模型；选「沿用当前」则跟随模型配置里的当前模型'
+        : '还没有已生效的逻辑模型或路由策略，请联系管理员在 Gateway 中启用后再到「模型配置」选用';
+    }
+    select.classList.toggle('is-warn', !groups.length && !current);
+  }
+
+  function fillAgentModalOptions(agent = null) {
+    fillAgentModelSelect(agent);
+    const kbItems = (knowledgeBases || []).filter((kb) => isKbEnabled('self', kb.id));
+    renderAgentBindCheckboxes(
+      'agentSkillBindList',
+      skillConfigs || [],
+      agent?.skillIds || [],
+      'id',
+      (item) => item.name || item.id,
+      'agentSkillCount',
+      { panel: 'skill', hint: '暂无 Skill，请先到 Skill 管理添加' }
+    );
     renderAgentBindCheckboxes(
       'agentKbBindList',
-      knowledgeBases || [],
+      kbItems,
       agent?.knowledgeBaseIds || [],
       'id',
       (item) => item.name || ('知识库 #' + item.id),
-      'agentKbCount'
+      'agentKbCount',
+      { panel: 'kb', hint: '暂无知识库，请先到知识库面板创建' }
     );
     renderAgentBindCheckboxes(
       'agentDsBindList',
       dataSources || [],
       agent?.dataSourceIds || [],
       'id',
-      (item) => item.name || ('数据源 #' + item.id),
-      'agentDsCount'
+      (item) => {
+        const tags = dsTagsOf(item);
+        const name = item.name || ('数据源 #' + item.id);
+        return tags.length ? `${name} · ${tags.join(' / ')}` : name;
+      },
+      'agentDsCount',
+      { panel: 'datasource', hint: '暂无数据源，请先到接口接入配置' }
     );
-    renderAgentBindCheckboxes('agentMcpBindList', mcpConfigs || [], agent?.mcpServerIds || [], 'id', (item) => item.name || item.id, 'agentMcpCount');
+    renderAgentBindCheckboxes(
+      'agentMcpBindList',
+      mcpConfigs || [],
+      agent?.mcpServerIds || [],
+      'id',
+      (item) => item.name || item.id,
+      'agentMcpCount',
+      { panel: 'mcp', hint: '暂无 MCP，请先到 MCP 管理添加' }
+    );
   }
 
-  function openAgentModal(item = null) {
+  async function refreshAgentModalSources() {
+    const tasks = [loadPlatformModels().catch(() => [])];
+    if (!knowledgeBases.length) {
+      tasks.push(loadKnowledgeBases(selectedKnowledgeBaseId).catch(() => {}));
+    }
+    if (!dataSources.length) {
+      tasks.push(loadDataSourcesFromApi().catch(() => {}));
+    }
+    await Promise.all(tasks);
+    paintAgentTags();
+  }
+
+  async function openAgentModal(item = null) {
     editingAgentId = item?.id || null;
     const agent = item ? normalizeAgent(item) : null;
     const title = document.getElementById('agentModalTitle');
@@ -4626,15 +6442,19 @@ export function initApp() {
     const description = document.getElementById('agentDescription');
     if (name) name.value = agent?.name || '';
     if (description) description.value = agent?.description || '';
+    agentDraftTags = normalizeDataTags(agent?.tags);
+    paintAgentTags();
     fillAgentModalOptions(agent);
     const policy = agent?.toolPolicy || defaultAgentToolPolicy();
     const toolEnabled = document.getElementById('agentToolEnabled');
     const allowMcp = document.getElementById('agentAllowMcp');
     const allowPipeline = document.getElementById('agentAllowPipeline');
+    const allowSandbox = document.getElementById('agentAllowSandbox');
     const maxRounds = document.getElementById('agentMaxRounds');
     if (toolEnabled) toolEnabled.checked = policy.enabled !== false;
     if (allowMcp) allowMcp.checked = Boolean(policy.allowMcp);
     if (allowPipeline) allowPipeline.checked = Boolean(policy.allowPipeline);
+    if (allowSandbox) allowSandbox.checked = policy.allowSandbox !== false;
     if (maxRounds) maxRounds.value = String(policy.maxRounds || 6);
     const enabledValue = agent?.enabled === false ? 'false' : 'true';
     const radio = document.querySelector(`#addAgentModal input[name="agentEnabled"][value="${enabledValue}"]`);
@@ -4642,6 +6462,26 @@ export function initApp() {
     updateAgentStatusOptions();
     document.getElementById('addAgentModal')?.classList.add('open');
     window.setTimeout(() => name?.focus(), 50);
+    try {
+      await refreshAgentModalSources();
+      if (document.getElementById('addAgentModal')?.classList.contains('open')) {
+        const picked = {
+          skillIds: readAgentBindIds('agentSkillBindList'),
+          knowledgeBaseIds: readAgentBindIds('agentKbBindList'),
+          dataSourceIds: readAgentBindIds('agentDsBindList'),
+          mcpServerIds: readAgentBindIds('agentMcpBindList'),
+          modelId: document.getElementById('agentModelSelect')?.value || agent?.modelId || '',
+        };
+        fillAgentModalOptions({
+          ...(agent || {}),
+          skillIds: picked.skillIds.length ? picked.skillIds : (agent?.skillIds || []),
+          knowledgeBaseIds: picked.knowledgeBaseIds.length ? picked.knowledgeBaseIds : (agent?.knowledgeBaseIds || []),
+          dataSourceIds: picked.dataSourceIds.length ? picked.dataSourceIds : (agent?.dataSourceIds || []),
+          mcpServerIds: picked.mcpServerIds.length ? picked.mcpServerIds : (agent?.mcpServerIds || []),
+          modelId: picked.modelId,
+        });
+      }
+    } catch (_) { /* keep first paint */ }
   }
 
   function closeAgentModal() {
@@ -4661,14 +6501,17 @@ export function initApp() {
       name,
       description: document.getElementById('agentDescription')?.value.trim() || '',
       enabled: document.querySelector('#addAgentModal input[name="agentEnabled"]:checked')?.value !== 'false',
+      modelId: document.getElementById('agentModelSelect')?.value.trim() || '',
       skillIds: readAgentBindIds('agentSkillBindList'),
       knowledgeBaseIds: readAgentBindIds('agentKbBindList').map(Number),
       dataSourceIds: readAgentBindIds('agentDsBindList').map(Number),
       mcpServerIds: readAgentBindIds('agentMcpBindList'),
+      tags: normalizeDataTags(agentDraftTags),
       toolPolicy: {
         enabled: document.getElementById('agentToolEnabled')?.checked !== false,
         allowMcp: Boolean(document.getElementById('agentAllowMcp')?.checked),
         allowPipeline: Boolean(document.getElementById('agentAllowPipeline')?.checked),
+        allowSandbox: document.getElementById('agentAllowSandbox')?.checked !== false,
         maxRounds: Number(document.getElementById('agentMaxRounds')?.value) || 6,
       },
       createdAt: agentConfigs.find((entry) => entry.id === editingAgentId)?.createdAt || Date.now(),
@@ -4679,12 +6522,21 @@ export function initApp() {
     } else {
       agentConfigs.push(payload);
     }
+    if (payload.enabled === false && activeAgentId === payload.id) {
+      activeAgentId = '';
+    }
     persistAgentData();
+    rememberDataTags(payload.tags);
     closeAgentModal();
     initAgentPanel();
     updateChatAgentOptions();
     updateCurrentModelLabel();
-    showAppToast(existing ? 'Agent 已更新' : 'Agent 已创建', 'ok');
+    showAppToast(
+      payload.enabled === false
+        ? (existing ? 'Agent 已更新（已停用）' : 'Agent 已创建（未启用）')
+        : (existing ? 'Agent 已更新，启用后即参与对话' : 'Agent 已创建并启用，将参与对话'),
+      'ok',
+    );
   }
 
   function renderAgentList() {
@@ -4692,108 +6544,122 @@ export function initApp() {
     const summary = document.getElementById('agentListSummary');
     if (!list) return;
     const keyword = (document.getElementById('agentSearchInput')?.value || '').trim().toLowerCase();
+    const tagFilter = document.getElementById('agentTagFilter')?.value || '';
+    fillTagFilter('agentTagFilter', collectResourceDataTags());
+    if (tagFilter) {
+      const select = document.getElementById('agentTagFilter');
+      if (select) select.value = tagFilter;
+    }
     const all = agentConfigs || [];
     const filtered = all.filter((item) => {
-      if (!keyword) return true;
-      const blob = `${item.name || ''} ${item.description || ''}`.toLowerCase();
-      return blob.includes(keyword);
+      const tags = normalizeDataTags(item.tags);
+      const blob = `${item.name || ''} ${item.description || ''} ${tags.join(' ')}`.toLowerCase();
+      const hitSearch = !keyword || blob.includes(keyword);
+      const hitTag = !tagFilter || tags.some((tag) => tag === tagFilter);
+      return hitSearch && hitTag;
     });
     if (summary) {
-      const activeName = getActiveAgent()?.name;
+      const enabledCount = getEnabledAgents().length;
       summary.textContent = all.length
-        ? (`共 ${all.length} 个` + (activeName ? ` · 对话中：${activeName}` : ' · 请在对话页选用'))
-        : '保存后请到对话页顶部选择要使用的 Agent';
+        ? (`共 ${all.length} 个 · 已启用 ${enabledCount} 个` + (enabledCount >= 2
+          ? '，对话将 Multi-Agent 编排'
+          : (enabledCount ? '，参与对话' : '，启用后即可对话')))
+        : '启用后即可在对话中使用';
     }
     if (!filtered.length) {
       list.innerHTML = all.length
         ? '<div class="agent-empty"><strong>没有匹配的 Agent</strong><span>试试其他关键词</span></div>'
-        : '<div class="agent-empty"><div class="agent-empty-icon" aria-hidden="true">◇</div><strong>还没有 Agent</strong><span>创建 Agent 后，对话将自动使用模型配置中的当前模型</span></div>';
+        : '<div class="agent-empty"><div class="agent-empty-icon" aria-hidden="true">◇</div><strong>还没有 Agent</strong><span>创建时可指定基座模型，并勾选 Skill、知识库、数据源与 MCP</span></div>';
       return;
     }
     list.innerHTML = filtered.map((item) => {
-      const activeModel = getActiveModel();
-      const modelName = activeModel
-        ? (`模型：${activeModel.displayName || activeModel.name}`)
-        : '模型：沿用当前配置';
+      const boundModel = getModelById(item.modelId);
+      const fallbackModel = getActiveModel();
+      const modelName = boundModel
+        ? (`模型：${boundModel.displayName || boundModel.name}`)
+        : (fallbackModel
+          ? (`模型：沿用 ${fallbackModel.displayName || fallbackModel.name}`)
+          : '模型：沿用当前配置');
       const chips = [
-        { label: modelName, tone: activeModel ? 'model' : 'soft' },
+        { label: modelName, tone: boundModel ? 'model' : 'soft' },
         (item.skillIds || []).length ? { label: `Skill ${item.skillIds.length}`, tone: 'soft' } : null,
         (item.knowledgeBaseIds || []).length ? { label: `知识库 ${item.knowledgeBaseIds.length}`, tone: 'soft' } : null,
         (item.dataSourceIds || []).length ? { label: `数据源 ${item.dataSourceIds.length}`, tone: 'soft' } : null,
         (item.mcpServerIds || []).length ? { label: `MCP ${item.mcpServerIds.length}`, tone: 'soft' } : null,
+        ...(normalizeDataTags(item.tags).map((tag) => ({ label: tag, tone: 'tag' }))),
         item.toolPolicy?.enabled === false ? { label: '无工具', tone: 'warn' } : null,
       ].filter(Boolean);
-      const active = item.id === activeAgentId;
       const disabled = item.enabled === false;
       return `
-      <article class="agent-card${active ? ' is-active' : ''}${disabled ? ' is-disabled' : ''}">
+      <article class="agent-card${disabled ? ' is-disabled' : ''}">
         <div class="agent-card-top">
           <div class="agent-card-title-wrap">
             <h4 class="agent-card-title">${escapeHtml(item.name)}</h4>
             <div class="agent-card-badges">
-              ${active ? '<span class="agent-badge agent-badge-active">对话中</span>' : ''}
-              <span class="agent-badge ${disabled ? 'agent-badge-off' : 'agent-badge-on'}">${disabled ? '已停用' : '已启用'}</span>
+              <span class="agent-badge ${disabled ? 'agent-badge-off' : 'agent-badge-on'}">${disabled ? '未上线' : '已上线'}</span>
             </div>
           </div>
           <p class="agent-card-desc">${escapeHtml(item.description || '未填写说明')}</p>
+          ${lifecycleBadgeHtml('agent', item.id, !disabled)}
         </div>
         <div class="agent-card-chips">
           ${chips.map((chip) => `<span class="agent-chip agent-chip-${chip.tone}">${escapeHtml(chip.label)}</span>`).join('')}
         </div>
         <div class="agent-card-actions">
           <button type="button" class="agent-action-primary" data-agent-action="edit" data-id="${escapeHtml(item.id)}">编辑</button>
-          <button type="button" data-agent-action="toggle" data-id="${escapeHtml(item.id)}">${disabled ? '启用' : '停用'}</button>
+          <button type="button" data-agent-action="toggle" data-id="${escapeHtml(item.id)}">${disabled ? '上线' : '下线'}</button>
+          <button type="button" data-agent-action="publish" data-id="${escapeHtml(item.id)}">发布</button>
           <button type="button" class="danger" data-agent-action="delete" data-id="${escapeHtml(item.id)}">删除</button>
         </div>
       </article>`;
     }).join('');
   }
 
-  function initAgentPanel() {
+  function renderAgentMarket() {
+    renderSharedCatalogCards('agentMarketGrid', 'agent', 'btn-install-shared-agent');
+  }
+
+  function renderDatasourceMarket() {
+    renderSharedCatalogCards('datasourceMarketGrid', 'datasource', 'btn-install-shared-datasource');
+  }
+
+  async function initAgentPanel() {
+    await refreshMyMarketListings();
     renderAgentList();
+    renderAgentMarket();
+    refreshSharedMarketCatalog('agent').then(() => renderAgentMarket()).catch(() => {});
+  }
+
+  function syncActiveAgent() {
+    // Exclusive “对话中” removed: all enabled agents are used together.
+    return getEnabledAgents();
   }
 
   function syncChatAgentPickerButton() {
     const btn = document.getElementById('chatAgentPickerBtn');
     if (!btn) return;
-    const enabled = (agentConfigs || []).filter((item) => item && item.enabled !== false);
-    const agent = getActiveAgent();
+    const enabled = getEnabledAgents();
     if (!enabled.length) {
       btn.textContent = '暂无 Agent';
-      btn.title = '请先在配置中心启用 Agent';
+      btn.title = '启用 Agent 后将自动用于对话';
       return;
     }
-    if (!agent) {
-      btn.textContent = '请选择 Agent';
-      btn.title = '选择已启用的 Agent';
+    if (enabled.length === 1) {
+      btn.textContent = 'Agent：' + enabled[0].name;
+      btn.title = enabled[0].description || enabled[0].name;
       return;
     }
-    btn.textContent = 'Agent：' + agent.name;
-    btn.title = agent.description || agent.name;
+    btn.textContent = `Agent：已启用 ${enabled.length} 个`;
+    btn.title = enabled.map((item) => item.name).join('、');
   }
 
   function updateChatAgentOptions() {
-    const list = document.getElementById('chatAgentPickerList');
-    if (!list) return;
-    const enabled = (agentConfigs || []).filter((item) => item && item.enabled !== false);
-    if (!enabled.some((item) => item.id === activeAgentId)) {
-      activeAgentId = enabled.length ? enabled[0].id : '';
-      persistAgentData();
-    }
-    if (!enabled.length) {
-      list.innerHTML = '<div class="chat-kb-picker-empty">暂无可用 Agent</div>';
-      syncChatAgentPickerButton();
-      return;
-    }
-    list.innerHTML = enabled.map((item) => `
-      <label class="chat-kb-picker-item">
-        <input type="radio" name="chatAgentPick" value="${escapeHtml(item.id)}"${item.id === activeAgentId ? ' checked' : ''}>
-        <span>${escapeHtml(item.name)}</span>
-      </label>`).join('');
+    syncActiveAgent();
     syncChatAgentPickerButton();
   }
 
   function setActiveAgent(id) {
+    // Kept for compatibility; no longer exclusive — chat uses all enabled agents.
     activeAgentId = id || '';
     persistAgentData();
     updateChatAgentOptions();
@@ -4820,8 +6686,8 @@ export function initApp() {
     document.addEventListener('click', closeMenu);
     menu.addEventListener('change', (event) => {
       const input = event.target.closest('input[name="chatAgentPick"]');
-      if (!input || !input.value) return;
-      setActiveAgent(input.value);
+      if (!input) return;
+      setActiveAgent(input.value || '');
       closeMenu();
     });
   }
@@ -4849,6 +6715,249 @@ export function initApp() {
   }
 
   let gatewayAdminProvidersCache = [];
+  let gatewayAdminModelsCache = [];
+  let gatewayAdminRoutesCache = [];
+  let gwRouteOrderedIds = [];
+  let selectedGwProviderId = null;
+
+  function gatewayAdapterForPreset(id) {
+    if (id === 'anthropic') return 'anthropic';
+    if (id === 'google') return 'google';
+    return 'openai_compatible';
+  }
+
+  function gatewayProviderSlug(preset, override = '') {
+    const custom = (override || '').trim();
+    if (custom) return custom;
+    if (preset && preset.id && preset.id !== 'custom') return preset.id;
+    return '';
+  }
+
+  function existingGatewayModelIds() {
+    return new Set((gatewayAdminModelsCache || []).map((m) => String(m.model_id || '')));
+  }
+
+  function showGatewayProviderTest(type, msg) {
+    renderModalTestBanner(document.getElementById('addGatewayProviderTestResult'), type, msg);
+  }
+
+  function renderGwProviderGrid() {
+    const grid = document.getElementById('gwProviderGrid');
+    if (!grid) return;
+    grid.innerHTML = PROVIDER_PRESETS.map((p) =>
+      `<button type="button" class="provider-chip provider-${p.id}" data-provider="${p.id}">${escapeHtml(p.name)}</button>`
+    ).join('');
+  }
+
+  function renderGwProviderModels(preset) {
+    const box = document.getElementById('gwProviderModels');
+    if (!box) return;
+    const models = Array.isArray(preset?.models) ? preset.models.filter(Boolean) : [];
+    if (!preset || preset.id === 'custom' || !models.length) {
+      box.innerHTML = '<div class="form-help" style="margin:0">自定义厂商请在下方填写模型名后点「加入列表」</div>';
+      return;
+    }
+    const existing = existingGatewayModelIds();
+    const preferred = preset.model || models[0];
+    box.innerHTML = models.map((name) => {
+      const already = existing.has(name);
+      const checked = already || name === preferred ? 'checked' : '';
+      const disabled = already ? 'disabled' : '';
+      const extra = already ? ' is-existing' : '';
+      const note = already ? ' <span class="authz-chip">已接入</span>' : '';
+      return `<label class="gw-model-chip${extra}">
+        <input type="checkbox" value="${escapeHtml(name)}" ${checked} ${disabled}>
+        <span>${escapeHtml(name)}</span>${note}
+      </label>`;
+    }).join('');
+  }
+
+  function getSelectedGwProviderModels() {
+    const box = document.getElementById('gwProviderModels');
+    if (!box) return [];
+    return Array.from(box.querySelectorAll('input[type="checkbox"]:checked'))
+      .map((el) => (el.value || '').trim())
+      .filter(Boolean);
+  }
+
+  function addCustomGwProviderModel() {
+    const input = document.getElementById('gwProviderModelCustom');
+    const box = document.getElementById('gwProviderModels');
+    const name = (input?.value || '').trim();
+    if (!name) {
+      showAppToast('请填写要加入的模型名', 'warn');
+      return;
+    }
+    if (!box) return;
+    const exists = Array.from(box.querySelectorAll('input[type="checkbox"]'))
+      .some((el) => el.value === name);
+    if (exists) {
+      showAppToast('该模型已在列表中', 'warn');
+      return;
+    }
+    const placeholder = box.querySelector('.form-help');
+    if (placeholder) placeholder.remove();
+    const already = existingGatewayModelIds().has(name);
+    const label = document.createElement('label');
+    label.className = 'gw-model-chip' + (already ? ' is-existing' : '');
+    label.innerHTML = `<input type="checkbox" value="${escapeHtml(name)}" checked ${already ? 'disabled' : ''}>
+      <span>${escapeHtml(name)}</span>${already ? ' <span class="authz-chip">已接入</span>' : ''}`;
+    box.appendChild(label);
+    if (input) input.value = '';
+    markSaveReady('saveGatewayProviderBtn', false);
+  }
+
+  function selectGwProvider(id) {
+    selectedGwProviderId = id;
+    const preset = PROVIDER_PRESETS.find((p) => p.id === id);
+    document.querySelectorAll('#gwProviderGrid .provider-chip').forEach((b) => {
+      b.classList.toggle('active', b.dataset.provider === id);
+    });
+    if (!preset) return;
+    const isCustom = preset.id === 'custom';
+    setFieldValue('gwProviderSlug', isCustom ? '' : preset.id);
+    setFieldValue('gwProviderBaseUrl', preset.baseUrl);
+    const adapterEl = document.getElementById('gwProviderAdapter');
+    if (adapterEl) adapterEl.value = gatewayAdapterForPreset(preset.id);
+    const keyInput = document.getElementById('gwProviderApiKey');
+    if (keyInput) keyInput.placeholder = preset.keyHint || 'sk-...';
+    renderGwProviderModels(preset);
+    showGatewayProviderTest('', '');
+    markSaveReady('saveGatewayProviderBtn', false);
+  }
+
+  function resetAddGatewayProviderForm() {
+    selectedGwProviderId = null;
+    ['gwProviderSlug', 'gwProviderBaseUrl', 'gwProviderApiKey', 'gwProviderModelCustom'].forEach((id) => setFieldValue(id, ''));
+    const adapterEl = document.getElementById('gwProviderAdapter');
+    if (adapterEl) adapterEl.value = 'openai_compatible';
+    renderGwProviderModels(null);
+    document.querySelectorAll('#gwProviderGrid .provider-chip').forEach((b) => b.classList.remove('active'));
+    showGatewayProviderTest('', '');
+    markSaveReady('saveGatewayProviderBtn', false);
+  }
+
+  function openAddGatewayProvider() {
+    renderGwProviderGrid();
+    resetAddGatewayProviderForm();
+    document.getElementById('addGatewayProviderModal')?.classList.add('open');
+  }
+
+  function closeAddGatewayProvider() {
+    document.getElementById('addGatewayProviderModal')?.classList.remove('open');
+  }
+
+  async function testGatewayProviderConnection() {
+    if (!selectedGwProviderId) {
+      showGatewayProviderTest('error', '请先选择厂商');
+      return;
+    }
+    const models = getSelectedGwProviderModels();
+    const custom = getFieldValue('gwProviderModelCustom');
+    const modelName = models[0] || custom;
+    if (!modelName) {
+      showGatewayProviderTest('error', '请至少勾选或填写一个模型用于测试');
+      return;
+    }
+    if (!getFieldValue('gwProviderBaseUrl') && selectedGwProviderId !== 'anthropic' && selectedGwProviderId !== 'google') {
+      showGatewayProviderTest('error', '请填写官方连接 (Base URL)');
+      return;
+    }
+    if (!getFieldValue('gwProviderApiKey')) {
+      showGatewayProviderTest('error', '请填写 API Key');
+      return;
+    }
+    const btn = document.getElementById('testGatewayProviderBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '测试中...'; }
+    showGatewayProviderTest('', '正在调用第三方大模型测试连接...');
+    try {
+      const res = await apiFetch('/api/models/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: {
+            provider: selectedGwProviderId,
+            providerName: getFieldValue('gwProviderSlug') || selectedGwProviderId,
+            name: modelName,
+            displayName: modelName,
+            apiKey: getFieldValue('gwProviderApiKey'),
+            baseUrl: getFieldValue('gwProviderBaseUrl'),
+          },
+        }),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok || !j.ok) {
+        markSaveReady('saveGatewayProviderBtn', false);
+        showGatewayProviderTest('error', j.message || j.error || '连接失败');
+      } else {
+        markSaveReady('saveGatewayProviderBtn', true);
+        showGatewayProviderTest('ok', '连接成功，可保存该厂商' + (j.reply ? '（模型回复：' + j.reply + '）' : ''));
+      }
+    } catch (e) {
+      markSaveReady('saveGatewayProviderBtn', false);
+      showGatewayProviderTest('error', '连接失败：' + (e.message || e));
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '测试连接'; }
+    }
+  }
+
+  async function saveGatewayProvider() {
+    if (!selectedGwProviderId) {
+      showGatewayProviderTest('error', '请先选择厂商');
+      return;
+    }
+    const preset = PROVIDER_PRESETS.find((p) => p.id === selectedGwProviderId);
+    const name = gatewayProviderSlug(preset, getFieldValue('gwProviderSlug'));
+    const baseUrl = getFieldValue('gwProviderBaseUrl');
+    const apiKey = getFieldValue('gwProviderApiKey');
+    const adapter = document.getElementById('gwProviderAdapter')?.value || gatewayAdapterForPreset(selectedGwProviderId);
+    if (!name) {
+      showGatewayProviderTest('error', '请填写厂商标识');
+      return;
+    }
+    if (!baseUrl && selectedGwProviderId !== 'anthropic' && selectedGwProviderId !== 'google') {
+      showGatewayProviderTest('error', '请填写官方连接 (Base URL)');
+      return;
+    }
+    if (!apiKey) {
+      const existing = gatewayAdminProvidersCache.find((p) => p.name === name);
+      if (!existing) {
+        showGatewayProviderTest('error', '请填写 API Key');
+        return;
+      }
+    }
+    const extra = getFieldValue('gwProviderModelCustom');
+    const modelNames = getSelectedGwProviderModels();
+    if (extra && !modelNames.includes(extra)) modelNames.push(extra);
+    const existingIds = existingGatewayModelIds();
+    const models = modelNames
+      .filter((id) => !existingIds.has(id))
+      .map((id) => ({ model_id: id, display_name: id, upstream_model: id }));
+    const btn = document.getElementById('saveGatewayProviderBtn');
+    if (btn) { btn.disabled = true; }
+    try {
+      const data = await gatewayAdminApi('/providers/bootstrap', {
+        method: 'POST',
+        body: JSON.stringify({
+          name,
+          adapter,
+          base_url: baseUrl,
+          api_key: apiKey,
+          models,
+        }),
+      });
+      const added = (data.added_models || []).length;
+      const skipped = (data.skipped_models || []).length;
+      const action = data.created_provider ? '已新增厂商' : '已更新厂商';
+      showAppToast(`${action} ${name}，接入 ${added} 个模型${skipped ? `，跳过 ${skipped} 个已存在` : ''}`, 'ok');
+      closeAddGatewayProvider();
+      await refreshGatewayAdminAll();
+    } catch (error) {
+      showGatewayProviderTest('error', error.message || '保存失败');
+    } finally {
+      if (btn) { btn.disabled = false; }
+    }
+  }
 
   async function loadGatewayAdminProviders() {
     const box = document.getElementById('gatewayAdminProvidersList');
@@ -4857,8 +6966,8 @@ export function initApp() {
     gatewayAdminProvidersCache = data.items || [];
     if (select) {
       select.innerHTML = gatewayAdminProvidersCache.map((p) =>
-        `<option value="${p.id}">${escapeHtml(p.name)} (${escapeHtml(p.adapter)})${p.has_api_key ? '' : ' · 缺Key'}</option>`
-      ).join('') || '<option value="">暂无厂商</option>';
+        `<option value="${p.id}">${escapeHtml(gatewayProviderLabel(p))}${p.has_api_key ? '' : ' · 缺Key'}</option>`
+      ).join('') || '<option value="">暂无厂商，请先在「厂商密钥」添加</option>';
     }
     if (!box) return;
     if (!gatewayAdminProvidersCache.length) {
@@ -4894,12 +7003,20 @@ export function initApp() {
     box.innerHTML = '<div class="doc-empty-hint">加载中…</div>';
     const data = await gatewayAdminApi('/models');
     const items = data.items || [];
+    gatewayAdminModelsCache = items;
     if (!items.length) {
-      box.innerHTML = '<div class="doc-empty-hint">暂无逻辑模型，请在上方表单新增</div>';
+      box.innerHTML = '<div class="doc-empty-hint">暂无逻辑模型，点击右上角「新增逻辑模型」</div>';
       return;
     }
-    box.innerHTML = items.map((m) => `
-      <div class="authz-perm-row">
+    box.innerHTML = items.map((m) => {
+      const tested = Boolean(m.tested_ok);
+      const active = Boolean(m.is_active) && tested;
+      const testChip = tested ? '测试通过' : '未测试';
+      const activateDisabled = !tested
+        ? 'disabled title="请先测试连接通过后再生效"'
+        : '';
+      return `
+      <div class="authz-perm-row${active ? '' : ' is-inactive'}">
         <div class="authz-perm-row__body">
           <div class="authz-perm-row__title">
             <span class="authz-perm-type">模型</span>
@@ -4908,13 +7025,18 @@ export function initApp() {
           <div class="authz-perm-row__meta">
             <span class="authz-chip">${escapeHtml(m.model_id)}</span>
             <span>${escapeHtml(m.provider_name || '')} → ${escapeHtml(m.upstream_model || '')}</span>
-            <span class="authz-chip">${m.is_active ? '启用' : '停用'}</span>
+            <span class="authz-chip ${tested ? 'is-on' : 'is-off'}">${testChip}</span>
+            <span class="authz-chip ${active ? 'is-on' : 'is-off'}">${active ? '已生效' : '失效'}</span>
           </div>
         </div>
         <div class="authz-perm-row__actions">
+          <button type="button" class="btn-secondary" data-model-test="${m.id}">测试</button>
+          <button type="button" class="btn-secondary" data-model-edit="${m.id}">编辑</button>
+          <button type="button" class="btn-secondary" data-model-toggle="${m.id}" data-active="${active ? '1' : '0'}" ${activateDisabled}>${active ? '失效' : '生效'}</button>
           <button type="button" class="btn-secondary danger" data-model-del="${m.id}">删除</button>
         </div>
-      </div>`).join('');
+      </div>`;
+    }).join('');
   }
 
   async function loadGatewayAdminRoutes() {
@@ -4923,12 +7045,16 @@ export function initApp() {
     box.innerHTML = '<div class="doc-empty-hint">加载中…</div>';
     const data = await gatewayAdminApi('/routes');
     const items = data.items || [];
+    gatewayAdminRoutesCache = items;
     if (!items.length) {
-      box.innerHTML = '<div class="doc-empty-hint">暂无路由策略</div>';
+      box.innerHTML = '<div class="doc-empty-hint">暂无路由策略，点击右上角「新增策略」</div>';
       return;
     }
-    box.innerHTML = items.map((r) => `
-      <div class="authz-perm-row">
+    box.innerHTML = items.map((r) => {
+      const active = Boolean(r.is_active);
+      const chain = escapeHtml((r.model_ids || []).join(' → ') || '-');
+      return `
+      <div class="authz-perm-row${active ? '' : ' is-inactive'}" data-route-id="${r.id}">
         <div class="authz-perm-row__body">
           <div class="authz-perm-row__title">
             <span class="authz-perm-type">路由</span>
@@ -4936,11 +7062,464 @@ export function initApp() {
           </div>
           <div class="authz-perm-row__meta">
             <span>${escapeHtml(r.description || '')}</span>
-            <span class="authz-chip">${escapeHtml((r.model_ids || []).join(' → ') || '-')}</span>
-            <span class="authz-chip">${r.is_active ? '启用' : '停用'}</span>
+            <span class="authz-chip">${chain}</span>
+            <span class="authz-chip ${active ? 'is-on' : 'is-off'}">${active ? '已生效' : '已失效'}</span>
           </div>
         </div>
-      </div>`).join('');
+        <div class="authz-perm-row__actions">
+          <button type="button" class="btn-secondary" data-route-edit="${r.id}">编辑</button>
+          <button type="button" class="btn-secondary" data-route-toggle="${r.id}" data-active="${active ? '1' : '0'}">${active ? '失效' : '生效'}</button>
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  function splitRouteModelIds(raw) {
+    return String(raw || '')
+      .split(/[,，\s]+/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+  }
+
+  function setGwRouteOrderedIds(ids) {
+    const seen = new Set();
+    gwRouteOrderedIds = [];
+    (ids || []).forEach((id) => {
+      const value = String(id || '').trim();
+      if (!value || seen.has(value)) return;
+      seen.add(value);
+      gwRouteOrderedIds.push(value);
+    });
+  }
+
+  function addGwRouteModel(id) {
+    const value = String(id || '').trim();
+    if (!value) {
+      showAppToast('请填写要加入的模型 ID', 'warn');
+      return;
+    }
+    if (gwRouteOrderedIds.includes(value)) {
+      showAppToast('该模型已在列表中', 'warn');
+      return;
+    }
+    gwRouteOrderedIds.push(value);
+    renderGwRouteModelPick();
+  }
+
+  function moveGwRouteModel(index, delta) {
+    const next = index + delta;
+    if (index < 0 || next < 0 || next >= gwRouteOrderedIds.length) return;
+    const copy = gwRouteOrderedIds.slice();
+    const [item] = copy.splice(index, 1);
+    copy.splice(next, 0, item);
+    gwRouteOrderedIds = copy;
+    renderGwRouteModelPick();
+  }
+
+  function removeGwRouteModel(index) {
+    if (index < 0 || index >= gwRouteOrderedIds.length) return;
+    gwRouteOrderedIds.splice(index, 1);
+    renderGwRouteModelPick();
+  }
+
+  function renderGwRouteModelPick() {
+    const box = document.getElementById('gwRouteModelPick');
+    if (!box) return;
+    const catalog = (gatewayAdminModelsCache || []).map((m) => m.model_id).filter(Boolean);
+    const selectedSet = new Set(gwRouteOrderedIds);
+    const available = catalog.filter((id) => !selectedSet.has(id));
+    const last = gwRouteOrderedIds.length - 1;
+    const orderHtml = gwRouteOrderedIds.length
+      ? gwRouteOrderedIds.map((id, i) => `
+          <div class="gw-route-order-row" data-index="${i}">
+            <span class="gw-route-order-num">${i + 1}</span>
+            <strong class="gw-route-order-name">${escapeHtml(id)}</strong>
+            <div class="gw-route-order-ops">
+              <button type="button" class="btn-secondary" data-route-move="-1"${i === 0 ? ' disabled' : ''}>上移</button>
+              <button type="button" class="btn-secondary" data-route-move="1"${i === last ? ' disabled' : ''}>下移</button>
+              <button type="button" class="btn-secondary" data-route-remove>移除</button>
+            </div>
+          </div>`).join('')
+      : '<div class="form-help" style="margin:0">尚未选择模型，从下方点选加入</div>';
+    const availHtml = available.length
+      ? available.map((id) =>
+          `<button type="button" class="gw-model-chip" data-route-add="${escapeHtml(id)}">${escapeHtml(id)}</button>`
+        ).join('')
+      : '<div class="form-help" style="margin:0">没有更多可加入的逻辑模型</div>';
+    box.innerHTML = `
+      <div class="gw-route-order-list">${orderHtml}</div>
+      <span class="gw-route-available-label">可加入（点选追加到末尾）</span>
+      <div class="gw-model-pick">${availHtml}</div>`;
+  }
+
+  function collectGwRouteModelIds() {
+    const extra = splitRouteModelIds(document.getElementById('gwRouteModelsExtra')?.value);
+    extra.forEach((id) => {
+      if (!gwRouteOrderedIds.includes(id)) gwRouteOrderedIds.push(id);
+    });
+    return gwRouteOrderedIds.slice();
+  }
+
+  function addGwRouteModelFromInput() {
+    const input = document.getElementById('gwRouteModelsExtra');
+    addGwRouteModel(input?.value);
+    if (input) input.value = '';
+  }
+
+  function closeEditGatewayRoute() {
+    document.getElementById('editGatewayRouteModal')?.classList.remove('open');
+  }
+
+  async function openAddGatewayRoute() {
+    if (!gatewayAdminModelsCache.length) {
+      try { await loadGatewayAdminModels(); } catch (_) { /* ignore */ }
+    }
+    document.getElementById('gwRouteEditId').value = '';
+    document.getElementById('editGatewayRouteTitle').textContent = '新增路由策略';
+    document.getElementById('editGatewayRouteSubtitle').textContent = '创建后可在列表中编辑、生效或失效';
+    const nameEl = document.getElementById('gwRouteName');
+    if (nameEl) {
+      nameEl.value = '';
+      nameEl.disabled = false;
+    }
+    setFieldValue('gwRouteDesc', '');
+    setFieldValue('gwRouteModelsExtra', '');
+    const activeEl = document.getElementById('gwRouteActive');
+    if (activeEl) activeEl.checked = true;
+    const hint = document.getElementById('gwRouteNameHint');
+    if (hint) hint.textContent = '聊天请求里填写的路由名。创建后不可改名，避免调用方失效。';
+    setGwRouteOrderedIds([]);
+    renderGwRouteModelPick();
+    document.getElementById('editGatewayRouteModal')?.classList.add('open');
+  }
+
+  async function openEditGatewayRoute(routeId) {
+    if (!gatewayAdminModelsCache.length) {
+      try { await loadGatewayAdminModels(); } catch (_) { /* ignore */ }
+    }
+    const route = gatewayAdminRoutesCache.find((r) => String(r.id) === String(routeId));
+    if (!route) {
+      showAppToast('未找到该路由策略', 'warn');
+      return;
+    }
+    document.getElementById('gwRouteEditId').value = String(route.id);
+    document.getElementById('editGatewayRouteTitle').textContent = '编辑路由策略';
+    document.getElementById('editGatewayRouteSubtitle').textContent = '修改说明、模型顺序或生效状态';
+    const nameEl = document.getElementById('gwRouteName');
+    if (nameEl) {
+      nameEl.value = route.name || '';
+      nameEl.disabled = true;
+    }
+    setFieldValue('gwRouteDesc', route.description || '');
+    setFieldValue('gwRouteModelsExtra', '');
+    const activeEl = document.getElementById('gwRouteActive');
+    if (activeEl) activeEl.checked = Boolean(route.is_active);
+    const hint = document.getElementById('gwRouteNameHint');
+    if (hint) hint.textContent = '策略名创建后不可修改。';
+    setGwRouteOrderedIds(route.model_ids || []);
+    renderGwRouteModelPick();
+    document.getElementById('editGatewayRouteModal')?.classList.add('open');
+  }
+
+  async function saveGatewayRoute() {
+    const editId = (document.getElementById('gwRouteEditId')?.value || '').trim();
+    const name = document.getElementById('gwRouteName')?.value?.trim();
+    const description = document.getElementById('gwRouteDesc')?.value?.trim() || '';
+    const model_ids = collectGwRouteModelIds();
+    const is_active = Boolean(document.getElementById('gwRouteActive')?.checked);
+    if (!editId && !name) {
+      showAppToast('请填写策略名', 'warn');
+      return;
+    }
+    if (!model_ids.length) {
+      showAppToast('请至少选择或填写一个逻辑模型', 'warn');
+      return;
+    }
+    const btn = document.getElementById('saveGatewayRouteBtn');
+    if (btn) btn.disabled = true;
+    try {
+      if (editId) {
+        await gatewayAdminApi('/routes/' + editId, {
+          method: 'PATCH',
+          body: JSON.stringify({ description, model_ids, is_active }),
+        });
+        showAppToast(is_active ? '路由策略已更新并生效' : '路由策略已更新（已失效）', 'ok');
+      } else {
+        await gatewayAdminApi('/routes', {
+          method: 'POST',
+          body: JSON.stringify({ name, description, model_ids, is_active }),
+        });
+        showAppToast(is_active ? '路由策略已创建并生效' : '路由策略已创建（未生效）', 'ok');
+      }
+      closeEditGatewayRoute();
+      await loadGatewayAdminRoutes();
+    } catch (error) {
+      showAppToast(error.message || '保存路由失败', 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function toggleGatewayRoute(routeId, currentlyActive) {
+    try {
+      await gatewayAdminApi('/routes/' + routeId, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_active: !currentlyActive }),
+      });
+      showAppToast(currentlyActive ? '策略已失效' : '策略已生效', 'ok');
+      await loadGatewayAdminRoutes();
+    } catch (error) {
+      showAppToast(error.message || '更新状态失败', 'error');
+    }
+  }
+
+  function gatewayProviderLabel(p) {
+    if (!p) return '';
+    const preset = PROVIDER_PRESETS.find((item) => item.id === p.name);
+    const title = preset?.name || p.name;
+    return title === p.name ? `${p.name}` : `${title}（${p.name}）`;
+  }
+
+  function getGwProviderById(providerId) {
+    return gatewayAdminProvidersCache.find((p) => String(p.id) === String(providerId)) || null;
+  }
+
+  function upstreamOptionsForProvider(provider) {
+    const names = [];
+    const seen = new Set();
+    const add = (name) => {
+      const value = String(name || '').trim();
+      if (!value || seen.has(value)) return;
+      seen.add(value);
+      names.push(value);
+    };
+    if (!provider) return names;
+    const preset = PROVIDER_PRESETS.find((item) => item.id === provider.name);
+    (preset?.models || []).forEach(add);
+    add(preset?.model);
+    (gatewayAdminModelsCache || [])
+      .filter((m) => String(m.provider_id) === String(provider.id))
+      .forEach((m) => add(m.upstream_model));
+    return names;
+  }
+
+  function syncGwModelUpstreamCustom() {
+    const select = document.getElementById('gwModelUpstream');
+    const custom = document.getElementById('gwModelUpstreamCustom');
+    if (!select || !custom) return;
+    const useCustom = select.value === '__custom__';
+    custom.hidden = !useCustom;
+  }
+
+  function getSelectedGwUpstream() {
+    const selectValue = (document.getElementById('gwModelUpstream')?.value || '').trim();
+    if (selectValue === '__custom__') {
+      return (document.getElementById('gwModelUpstreamCustom')?.value || '').trim();
+    }
+    return selectValue;
+  }
+
+  function fillGwModelUpstreamOptions(preferred = '') {
+    const select = document.getElementById('gwModelUpstream');
+    const custom = document.getElementById('gwModelUpstreamCustom');
+    const hint = document.getElementById('gwModelUpstreamHint');
+    if (!select) return;
+    const provider = getGwProviderById(document.getElementById('gwModelProvider')?.value);
+    const names = upstreamOptionsForProvider(provider);
+    if (!provider) {
+      select.innerHTML = '<option value="">请先选择厂商</option>';
+      select.disabled = true;
+      if (custom) { custom.hidden = true; custom.value = ''; }
+      if (hint) hint.textContent = '先选厂商，再从该厂商常用模型中选择。';
+      return;
+    }
+    select.disabled = false;
+    const options = names.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`);
+    options.push('<option value="__custom__">其他（自定义输入）</option>');
+    select.innerHTML = options.join('');
+    const wanted = preferred || names[0] || '';
+    if (wanted && names.includes(wanted)) {
+      select.value = wanted;
+      if (custom) { custom.hidden = true; custom.value = ''; }
+    } else if (wanted) {
+      select.value = '__custom__';
+      if (custom) { custom.hidden = false; custom.value = wanted; }
+    } else {
+      select.value = '__custom__';
+      if (custom) { custom.hidden = false; custom.value = ''; }
+    }
+    if (hint) {
+      hint.textContent = names.length
+        ? `已加载 ${gatewayProviderLabel(provider)} 的常用模型，也可选「其他」自行填写`
+        : '该厂商暂无预设模型，请自定义输入上游模型名';
+    }
+    syncGwModelUpstreamCustom();
+  }
+
+  function applyGwUpstreamToIdentity() {
+    const editing = Boolean((document.getElementById('gwModelEditId')?.value || '').trim());
+    if (editing) return;
+    const upstream = getSelectedGwUpstream();
+    if (!upstream) return;
+    const idEl = document.getElementById('gwModelId');
+    const displayEl = document.getElementById('gwModelDisplay');
+    if (idEl && !idEl.dataset.touched) idEl.value = upstream;
+    if (displayEl && !displayEl.dataset.touched) displayEl.value = upstream;
+  }
+
+  function fillGwModelProviderSelect(preferredId = '') {
+    const select = document.getElementById('gwModelProvider');
+    if (!select) return;
+    const items = gatewayAdminProvidersCache || [];
+    select.innerHTML = items.map((p) =>
+      `<option value="${p.id}">${escapeHtml(gatewayProviderLabel(p))}${p.has_api_key ? '' : ' · 缺Key'}</option>`
+    ).join('') || '<option value="">暂无厂商，请先在「厂商密钥」添加</option>';
+    if (preferredId && items.some((p) => String(p.id) === String(preferredId))) {
+      select.value = String(preferredId);
+    }
+  }
+
+  function closeEditGatewayModel() {
+    document.getElementById('editGatewayModelModal')?.classList.remove('open');
+  }
+
+  async function openAddGatewayModel() {
+    if (!gatewayAdminProvidersCache.length) {
+      try { await loadGatewayAdminProviders(); } catch (_) { /* ignore */ }
+    }
+    if (!gatewayAdminProvidersCache.length) {
+      showAppToast('请先在「厂商密钥」添加厂商', 'warn');
+      return;
+    }
+    document.getElementById('gwModelEditId').value = '';
+    document.getElementById('editGatewayModelTitle').textContent = '新增逻辑模型';
+    document.getElementById('editGatewayModelSubtitle').textContent = '从已配置厂商和下拉模型列表中选择；保存后需测试通过才能生效';
+    const idEl = document.getElementById('gwModelId');
+    const displayEl = document.getElementById('gwModelDisplay');
+    if (idEl) { idEl.value = ''; idEl.disabled = false; delete idEl.dataset.touched; }
+    if (displayEl) { displayEl.value = ''; delete displayEl.dataset.touched; }
+    const hint = document.getElementById('gwModelIdHint');
+    if (hint) hint.textContent = '聊天请求使用的名称。创建后不可修改。';
+    const testBtn = document.getElementById('testGatewayModelBtn');
+    if (testBtn) testBtn.hidden = true;
+    fillGwModelProviderSelect();
+    fillGwModelUpstreamOptions('');
+    applyGwUpstreamToIdentity();
+    document.getElementById('editGatewayModelModal')?.classList.add('open');
+  }
+
+  async function openEditGatewayModel(modelPk) {
+    if (!gatewayAdminProvidersCache.length) {
+      try { await loadGatewayAdminProviders(); } catch (_) { /* ignore */ }
+    }
+    const model = gatewayAdminModelsCache.find((m) => String(m.id) === String(modelPk));
+    if (!model) {
+      showAppToast('未找到该逻辑模型', 'warn');
+      return;
+    }
+    document.getElementById('gwModelEditId').value = String(model.id);
+    document.getElementById('editGatewayModelTitle').textContent = '编辑逻辑模型';
+    document.getElementById('editGatewayModelSubtitle').textContent = '可改厂商、上游模型和显示名；映射变更后需重新测试才能生效';
+    const idEl = document.getElementById('gwModelId');
+    const displayEl = document.getElementById('gwModelDisplay');
+    if (idEl) {
+      idEl.value = model.model_id || '';
+      idEl.disabled = true;
+      idEl.dataset.touched = '1';
+    }
+    if (displayEl) {
+      displayEl.value = model.display_name || model.model_id || '';
+      displayEl.dataset.touched = '1';
+    }
+    const hint = document.getElementById('gwModelIdHint');
+    if (hint) hint.textContent = '逻辑 ID 创建后不可修改。';
+    const testBtn = document.getElementById('testGatewayModelBtn');
+    if (testBtn) testBtn.hidden = false;
+    fillGwModelProviderSelect(model.provider_id);
+    fillGwModelUpstreamOptions(model.upstream_model || '');
+    document.getElementById('editGatewayModelModal')?.classList.add('open');
+  }
+
+  async function saveGatewayModel() {
+    const editId = (document.getElementById('gwModelEditId')?.value || '').trim();
+    const model_id = document.getElementById('gwModelId')?.value?.trim();
+    const display_name = document.getElementById('gwModelDisplay')?.value?.trim() || model_id;
+    const provider_id = Number(document.getElementById('gwModelProvider')?.value || 0);
+    const upstream_model = getSelectedGwUpstream();
+    if (!provider_id) {
+      showAppToast('请选择厂商', 'warn');
+      return;
+    }
+    if (!upstream_model) {
+      showAppToast('请选择或填写上游模型名', 'warn');
+      return;
+    }
+    if (!editId && !model_id) {
+      showAppToast('请填写逻辑 ID', 'warn');
+      return;
+    }
+    const btn = document.getElementById('saveGatewayModelBtn');
+    if (btn) btn.disabled = true;
+    try {
+      if (editId) {
+        await gatewayAdminApi('/models/' + editId, {
+          method: 'PATCH',
+          body: JSON.stringify({ display_name, provider_id, upstream_model }),
+        });
+        showAppToast('逻辑模型已保存。若改了厂商或上游模型，请重新测试通过后再生效', 'ok');
+      } else {
+        await gatewayAdminApi('/models', {
+          method: 'POST',
+          body: JSON.stringify({ model_id, display_name, provider_id, upstream_model }),
+        });
+        showAppToast('逻辑模型已创建（未生效）。请测试连接通过后再点「生效」', 'ok');
+      }
+      closeEditGatewayModel();
+      await loadGatewayAdminModels();
+    } catch (error) {
+      showAppToast(error.message || '保存失败', 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function testGatewayLogicalModel(modelPk) {
+    const id = String(modelPk || '').trim();
+    if (!id) {
+      showAppToast('请先保存逻辑模型，再测试连接', 'warn');
+      return;
+    }
+    const editId = (document.getElementById('gwModelEditId')?.value || '').trim();
+    if (editId && editId === id) {
+      const model = gatewayAdminModelsCache.find((m) => String(m.id) === id);
+      const provider_id = Number(document.getElementById('gwModelProvider')?.value || 0);
+      const upstream_model = getSelectedGwUpstream();
+      if (model && (Number(model.provider_id) !== provider_id || (model.upstream_model || '') !== upstream_model)) {
+        showAppToast('厂商或上游模型已改，请先保存再测试', 'warn');
+        return;
+      }
+    }
+    try {
+      await gatewayAdminApi('/models/' + id + '/test', { method: 'POST', body: '{}' });
+      showAppToast('测试通过，可以点「生效」', 'ok');
+      await loadGatewayAdminModels();
+    } catch (error) {
+      showAppToast(error.message || '测试失败', 'error');
+      await loadGatewayAdminModels().catch(() => {});
+    }
+  }
+
+  async function toggleGatewayModel(modelPk, currentlyActive) {
+    try {
+      await gatewayAdminApi('/models/' + modelPk, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_active: !currentlyActive }),
+      });
+      showAppToast(currentlyActive ? '模型已失效' : '模型已生效', 'ok');
+      await loadGatewayAdminModels();
+    } catch (error) {
+      showAppToast(error.message || '更新状态失败', 'error');
+    }
   }
 
   async function refreshGatewayAdminAll() {
@@ -4980,63 +7559,36 @@ export function initApp() {
       document.getElementById('gatewayAdminRefreshModelsBtn')?.addEventListener('click', () => loadGatewayAdminModels().catch((e) => showAppToast(e.message, 'error')));
       document.getElementById('gatewayAdminRefreshRoutesBtn')?.addEventListener('click', () => loadGatewayAdminRoutes().catch((e) => showAppToast(e.message, 'error')));
       document.getElementById('gatewayAdminRefreshProvidersBtn')?.addEventListener('click', () => loadGatewayAdminProviders().catch((e) => showAppToast(e.message, 'error')));
-      document.getElementById('gwModelCreateBtn')?.addEventListener('click', async () => {
-        try {
-          const model_id = document.getElementById('gwModelId')?.value?.trim();
-          const display_name = document.getElementById('gwModelDisplay')?.value?.trim() || model_id;
-          const provider_id = Number(document.getElementById('gwModelProvider')?.value || 0);
-          const upstream_model = document.getElementById('gwModelUpstream')?.value?.trim() || model_id;
-          if (!model_id || !provider_id) {
-            showAppToast('请填写逻辑 ID 并选择厂商', 'warn');
-            return;
-          }
-          await gatewayAdminApi('/models', {
-            method: 'POST',
-            body: JSON.stringify({ model_id, display_name, provider_id, upstream_model }),
-          });
-          showAppToast('逻辑模型已创建', 'ok');
-          document.getElementById('gwModelId').value = '';
-          document.getElementById('gwModelDisplay').value = '';
-          document.getElementById('gwModelUpstream').value = '';
-          await loadGatewayAdminModels();
-        } catch (error) {
-          showAppToast(error.message || '创建失败', 'error');
+      document.getElementById('gatewayAdminRoutesList')?.addEventListener('click', async (e) => {
+        const editBtn = e.target.closest('[data-route-edit]');
+        if (editBtn) {
+          openEditGatewayRoute(editBtn.getAttribute('data-route-edit'));
+          return;
         }
-      });
-      document.getElementById('gwRouteCreateBtn')?.addEventListener('click', async () => {
-        try {
-          const name = document.getElementById('gwRouteName')?.value?.trim();
-          const description = document.getElementById('gwRouteDesc')?.value?.trim() || '';
-          const model_ids = String(document.getElementById('gwRouteModels')?.value || '')
-            .split(/[,，\s]+/)
-            .map((x) => x.trim())
-            .filter(Boolean);
-          if (!name || !model_ids.length) {
-            showAppToast('请填写策略名与至少一个逻辑模型', 'warn');
-            return;
-          }
-          // create or patch existing by name
-          const existing = (await gatewayAdminApi('/routes')).items || [];
-          const hit = existing.find((r) => r.name === name);
-          if (hit) {
-            await gatewayAdminApi('/routes/' + hit.id, {
-              method: 'PATCH',
-              body: JSON.stringify({ description, model_ids, is_active: true }),
-            });
-            showAppToast('路由策略已更新', 'ok');
-          } else {
-            await gatewayAdminApi('/routes', {
-              method: 'POST',
-              body: JSON.stringify({ name, description, model_ids }),
-            });
-            showAppToast('路由策略已创建', 'ok');
-          }
-          await loadGatewayAdminRoutes();
-        } catch (error) {
-          showAppToast(error.message || '保存路由失败', 'error');
+        const toggleBtn = e.target.closest('[data-route-toggle]');
+        if (toggleBtn) {
+          const id = toggleBtn.getAttribute('data-route-toggle');
+          const currentlyActive = toggleBtn.getAttribute('data-active') === '1';
+          await toggleGatewayRoute(id, currentlyActive);
         }
       });
       document.getElementById('gatewayAdminModelsList')?.addEventListener('click', async (e) => {
+        const testBtn = e.target.closest('[data-model-test]');
+        if (testBtn) {
+          await testGatewayLogicalModel(testBtn.getAttribute('data-model-test'));
+          return;
+        }
+        const editBtn = e.target.closest('[data-model-edit]');
+        if (editBtn) {
+          openEditGatewayModel(editBtn.getAttribute('data-model-edit'));
+          return;
+        }
+        const toggleBtn = e.target.closest('[data-model-toggle]');
+        if (toggleBtn) {
+          const currentlyActive = toggleBtn.getAttribute('data-active') === '1';
+          await toggleGatewayModel(toggleBtn.getAttribute('data-model-toggle'), currentlyActive);
+          return;
+        }
         const btn = e.target.closest('[data-model-del]');
         if (!btn) return;
         if (!confirm('确认删除该逻辑模型？')) return;
@@ -5074,16 +7626,39 @@ export function initApp() {
   }
 
   // usage panel kept
+  let gatewayUsageAbort = null;
 
   async function loadGatewayUsage() {
     const box = document.getElementById('gatewayUsageList');
     if (!box) return;
     const groupBy = document.getElementById('gatewayUsageGroupBy')?.value || 'model';
+    const loadId = String(Date.now());
+    box.dataset.loadId = loadId;
     box.innerHTML = '<div class="doc-empty-hint">加载中…</div>';
+    if (gatewayUsageAbort) {
+      try { gatewayUsageAbort.abort(); } catch (_) { /* ignore */ }
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    gatewayUsageAbort = controller;
+    const timer = controller
+      ? window.setTimeout(() => {
+        try { controller.abort(); } catch (_) { /* ignore */ }
+      }, 15000)
+      : null;
     try {
-      const res = await apiFetch('/api/gateway/v1/usage?group_by=' + encodeURIComponent(groupBy));
+      if (!getAuthToken()) {
+        throw new Error('未登录或登录已过期，请重新登录后点击刷新');
+      }
+      const res = await apiFetch(
+        '/api/gateway/v1/usage?group_by=' + encodeURIComponent(groupBy),
+        controller ? { signal: controller.signal } : {}
+      );
       const data = await res.json().catch(() => ({}));
+      if (box.dataset.loadId !== loadId) return;
       if (!res.ok) {
+        if (res.status === 401) {
+          throw new Error('登录已过期，请重新登录后点击刷新');
+        }
         const detail = typeof data.detail === 'string'
           ? data.detail
           : (data.detail?.message || data.message || `加载失败 (${res.status})`);
@@ -5110,7 +7685,15 @@ export function initApp() {
           </div>
         </div>`).join('');
     } catch (error) {
+      if (box.dataset.loadId !== loadId) return;
+      if (error?.name === 'AbortError') {
+        box.innerHTML = '<div class="doc-empty-hint">加载超时，请点击刷新重试</div>';
+        return;
+      }
       box.innerHTML = `<div class="doc-empty-hint">${escapeHtml(error.message || '加载失败')}</div>`;
+    } finally {
+      if (timer) window.clearTimeout(timer);
+      if (gatewayUsageAbort === controller) gatewayUsageAbort = null;
     }
   }
 
@@ -5128,6 +7711,520 @@ export function initApp() {
     }
   }
 
+  function formatDurationMs(ms) {
+    const n = Number(ms) || 0;
+    if (n < 1000) return `${n} ms`;
+    return `${(n / 1000).toFixed(n < 10000 ? 2 : 1)} s`;
+  }
+
+  function formatTraceJson(value, limit = 4000) {
+    if (value == null || value === '') return '';
+    let text = '';
+    try {
+      text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+    } catch (e) {
+      text = String(value);
+    }
+    if (text.length > limit) return `${text.slice(0, limit - 1)}…`;
+    return text;
+  }
+
+  function renderTraceIoBlock(request, response, errorText) {
+    const reqText = formatTraceJson(request);
+    const resText = formatTraceJson(response);
+    if (!reqText && !resText && !errorText) return '';
+    return `<div class="chat-trace-io">
+      ${reqText ? `<div class="chat-trace-io__col"><div class="chat-trace-io__label">入参</div><pre class="chat-trace-io__pre">${escapeHtml(reqText)}</pre></div>` : ''}
+      ${resText || errorText ? `<div class="chat-trace-io__col"><div class="chat-trace-io__label">返参</div><pre class="chat-trace-io__pre">${escapeHtml(resText || errorText || '')}</pre></div>` : ''}
+    </div>`;
+  }
+
+  function stageApiRequest(stage) {
+    const detail = stage?.detail && typeof stage.detail === 'object' ? stage.detail : {};
+    const api = detail.api && typeof detail.api === 'object' ? detail.api : null;
+    if (!api) return null;
+    return api.request || api.params || null;
+  }
+
+  function stageApiResponse(stage) {
+    const detail = stage?.detail && typeof stage.detail === 'object' ? stage.detail : {};
+    const api = detail.api && typeof detail.api === 'object' ? detail.api : null;
+    if (!api) return null;
+    if (api.response) return api.response;
+    if (stage?.error) return { error: stage.error };
+    return null;
+  }
+
+  function stageParticipant(stage) {
+    const id = String(stage?.id || '');
+    const name = String(stage?.name || '');
+    const detail = stage?.detail && typeof stage.detail === 'object' ? stage.detail : {};
+    const api = detail.api && typeof detail.api === 'object' ? detail.api : null;
+    const agentName = String(detail.agentName || detail.agent_name || '').trim();
+    if (id.startsWith('ma_supervisor') || name.includes('Supervisor')) return 'Supervisor';
+    if (id.startsWith('ma_worker') || name.startsWith('子 Agent') || name.startsWith('Agent：') || name.startsWith('Agent:')) {
+      return agentName || (name.includes('：') ? name.split('：').slice(1).join('：').trim() : (name.includes(':') ? name.split(':').slice(1).join(':').trim() : name)) || '子 Agent';
+    }
+    if (id.startsWith('ma_reduce') || name === '汇总') return '汇总';
+    if (id.startsWith('ma_qa') || name.includes('质检')) return '质检';
+    if (api) {
+      return api.datasourceName || api.virtualTable || api.url || 'API';
+    }
+    if (id === 'rag' || name.includes('知识库')) return '知识库';
+    if (id.startsWith('tool_') || name.startsWith('工具') || name.startsWith('接口')) {
+      return detail.tool || '工具';
+    }
+    if (id.startsWith('llm') || name.includes('LLM') || name.includes('模型')) return '模型';
+    if (agentName) return agentName;
+    if (id === 'context') return '会话入口';
+    return '编排';
+  }
+
+  function stageInnerTrack(stage) {
+    const id = String(stage?.id || '');
+    const name = String(stage?.name || '');
+    const sep = id.indexOf('__');
+    if (!id.startsWith('ma_worker') || sep < 0) return '';
+    const innerId = id.slice(sep + 2);
+    if (innerId.startsWith('llm') || name.includes('LLM') || name.includes('模型')) return 'model';
+    return 'tool';
+  }
+
+  function stageNodeExtra(stage, opts) {
+    const detail = stage?.detail && typeof stage.detail === 'object' ? stage.detail : {};
+    const api = detail.api && typeof detail.api === 'object' ? detail.api : null;
+    const bits = [];
+    if (!opts?.omitAgent && (detail.agentName || detail.agent_name)) {
+      bits.push(`Agent ${detail.agentName || detail.agent_name}`);
+    }
+    if (Array.isArray(detail.skills) && detail.skills.length) {
+      bits.push(`Skill ${detail.skills.slice(0, 3).join('/')}${detail.skills.length > 3 ? '…' : ''}`);
+    } else if (detail.skillInjected === false || detail.skillCount === 0) {
+      bits.push('未注入 Skill');
+    }
+    if (api) {
+      const method = api.method ? `${api.method} ` : '';
+      const label = api.datasourceName || api.virtualTable || api.url || '';
+      if (label) bits.push(`${method}${label}`.trim());
+      if (api.rowCount != null) bits.push(`${api.rowCount} 行`);
+      const req = api.request || api.params;
+      if (req && typeof req === 'object' && req.statisMonth) {
+        bits.push(`月 ${req.statisMonth}`);
+      }
+    } else if (detail.tool) {
+      bits.push(String(detail.tool));
+    }
+    return bits.join(' · ');
+  }
+
+  function renderChatTraceChips(items, emptyText) {
+    const list = Array.isArray(items) ? items : [];
+    if (!list.length) {
+      return `<div class="doc-empty-hint">${escapeHtml(emptyText || '无')}</div>`;
+    }
+    return `<div class="chat-trace-chips">${list.map((item) => {
+      if (typeof item === 'string') {
+        return `<span class="authz-chip chat-trace-chip">${escapeHtml(item)}</span>`;
+      }
+      const ok = item.ok !== false;
+      const title = item.title || item.name || item.label || '-';
+      const meta = item.meta || '';
+      return `<span class="authz-chip chat-trace-chip ${ok ? 'is-ok' : 'is-err'}" title="${escapeHtml(item.hint || meta || title)}">
+        <strong>${escapeHtml(title)}</strong>${meta ? ` <em>${escapeHtml(meta)}</em>` : ''}
+      </span>`;
+    }).join('')}</div>`;
+  }
+
+  function renderChatTraceAgents(agents, fallback) {
+    const list = Array.isArray(agents) && agents.length
+      ? agents
+      : (fallback?.agentName || fallback?.agentId
+        ? [{ name: fallback.agentName || fallback.agentId, role: 'primary', id: fallback.agentId || '' }]
+        : []);
+    return renderChatTraceChips(list.map((a) => ({
+      title: a.name || a.id || 'Agent',
+      meta: a.role && a.role !== 'primary' ? a.role : (a.id || ''),
+      hint: [a.role, a.id, a.name].filter(Boolean).join(' · '),
+      ok: true,
+    })), '本轮未记录 Agent');
+  }
+
+  function renderChatTraceApis(apiCalls) {
+    const list = Array.isArray(apiCalls) ? apiCalls : [];
+    if (!list.length) {
+      return renderChatTraceChips([], '本轮未调用外部接口 / 数据源');
+    }
+    return `<div class="chat-trace-api-list">${list.map((c, i) => {
+      const title = c.datasourceName || c.virtualTable || c.tool || '接口';
+      const method = c.method ? `${c.method} ` : '';
+      const url = c.url || '';
+      const dur = c.durationMs != null ? formatDurationMs(c.durationMs) : '';
+      const rows = c.rowCount != null ? `${c.rowCount} 行` : '';
+      const meta = [method + (url || c.virtualTable || ''), dur, rows].filter(Boolean).join(' · ');
+      const ok = c.ok !== false;
+      const request = c.request || c.params || null;
+      const response = c.response || (c.error ? { error: c.error } : null);
+      return `<div class="chat-trace-api-card ${ok ? 'is-ok' : 'is-err'}">
+        <div class="chat-trace-api-card__head">
+          <strong>#${i + 1} ${escapeHtml(title)}</strong>
+          <span>${escapeHtml(meta)}</span>
+        </div>
+        ${renderTraceIoBlock(request, response, c.error || '')}
+      </div>`;
+    }).join('')}</div>`;
+  }
+
+  function renderChatTraceToolTraces(toolTraces) {
+    const list = Array.isArray(toolTraces) ? toolTraces : [];
+    if (!list.length) return '';
+    return `<div class="chat-trace-tools">
+      ${list.map((t, i) => {
+        const api = t.api && typeof t.api === 'object' ? t.api : null;
+        const ok = t.ok !== false;
+        const request = (api && (api.request || api.params)) || t.arguments || null;
+        const response = (api && api.response) || t.result || (t.error ? { error: t.error } : null);
+        const apiLine = api
+          ? `${api.method || ''} ${api.datasourceName || api.virtualTable || api.url || ''}`.trim()
+            + (api.rowCount != null ? ` · ${api.rowCount} 行` : '')
+          : '';
+        return `<div class="tool-trace ${ok ? 'ok' : 'error'}">
+          <div class="tool-trace__head">#${i + 1} ${escapeHtml(t.tool || 'tool')}${t.agentName ? ` · ${escapeHtml(t.agentName)}` : ''}${t.duration_ms != null ? ` · ${escapeHtml(formatDurationMs(t.duration_ms))}` : ''}</div>
+          ${apiLine ? `<div class="tool-trace__args">${escapeHtml(apiLine)}</div>` : ''}
+          ${renderTraceIoBlock(request, response, t.error || '')}
+        </div>`;
+      }).join('')}
+    </div>`;
+  }
+
+  function renderSeqNode(stage, opts) {
+    const ms = Number(stage?.duration_ms) || 0;
+    const ok = (stage?.status || 'ok') === 'ok';
+    const extra = stageNodeExtra(stage, opts);
+    const ioBlock = renderTraceIoBlock(stageApiRequest(stage), stageApiResponse(stage), stage?.error || '');
+    const ioHtml = ioBlock
+      ? `<details class="chat-trace-seq__io"><summary>入参 / 返参</summary>${ioBlock}</details>`
+      : '';
+    const title = stage?.name || stage?.id || '步骤';
+    return `<div class="chat-trace-seq__node ${ok ? 'is-ok' : 'is-err'}">
+      <div class="chat-trace-seq__node-head">
+        <div class="chat-trace-seq__node-title">${escapeHtml(title)}</div>
+        <div class="chat-trace-seq__node-meta">${escapeHtml(formatDurationMs(ms))}${ok ? '' : ' · 失败'}</div>
+      </div>
+      ${extra ? `<div class="chat-trace-seq__node-extra">${escapeHtml(extra)}</div>` : ''}
+      ${ioHtml}
+    </div>`;
+  }
+
+  function traceLaneTemplate(participants, splitNames) {
+    return participants.map((p) => (
+      splitNames.has(p) ? 'minmax(300px, 2.2fr)' : 'minmax(128px, 1fr)'
+    )).join(' ');
+  }
+
+  function groupTraceRows(stages) {
+    const rows = [];
+    let open = null;
+    const flush = () => {
+      if (!open) return;
+      rows.push(open);
+      open = null;
+    };
+    stages.forEach((stage) => {
+      const participant = stageParticipant(stage);
+      const track = stageInnerTrack(stage);
+      if (!track) {
+        flush();
+        rows.push({ type: 'single', participant, stages: [stage] });
+        return;
+      }
+      if (track === 'model') {
+        flush();
+        open = { type: 'round', participant, model: stage, tools: [] };
+        return;
+      }
+      if (open && open.participant === participant) {
+        open.tools.push(stage);
+        return;
+      }
+      flush();
+      open = { type: 'round', participant, model: null, tools: [stage] };
+    });
+    flush();
+    return rows;
+  }
+
+  function renderChatTraceFlow(flow, totalMs) {
+    const stages = Array.isArray(flow) ? flow : [];
+    if (!stages.length) {
+      return '<div class="doc-empty-hint">本轮无分段流转记录。</div>';
+    }
+    const participants = [];
+    stages.forEach((s) => {
+      const p = stageParticipant(s);
+      if (!participants.includes(p)) participants.push(p);
+    });
+    const splitNames = new Set();
+    stages.forEach((s) => {
+      if (stageInnerTrack(s)) splitNames.add(stageParticipant(s));
+    });
+    const template = traceLaneTemplate(participants, splitNames);
+    const headerCells = participants.map((p) => {
+      if (!splitNames.has(p)) return `<div class="chat-trace-seq__lane">${escapeHtml(p)}</div>`;
+      return `<div class="chat-trace-seq__lane chat-trace-seq__lane--split">
+        <div class="chat-trace-seq__lane-title">${escapeHtml(p)}</div>
+        <div class="chat-trace-seq__sublanes"><span>模型</span><span>工具</span></div>
+      </div>`;
+    }).join('');
+    const rows = groupTraceRows(stages).map((row) => {
+      const col = participants.indexOf(row.participant);
+      const ids = row.stages
+        ? row.stages.map((s) => s.id || '').join(' ')
+        : [row.model?.id, ...(row.tools || []).map((s) => s.id)].filter(Boolean).join(' ');
+      const firstIdx = stages.indexOf(row.model || row.tools?.[0] || row.stages?.[0]) + 1;
+      const lastStage = row.type === 'round'
+        ? (row.tools.length ? row.tools[row.tools.length - 1] : row.model)
+        : row.stages[row.stages.length - 1];
+      const lastIdx = stages.indexOf(lastStage) + 1;
+      const idxLabel = firstIdx === lastIdx ? String(firstIdx) : `${firstIdx}–${lastIdx}`;
+      const inSplit = splitNames.has(row.participant);
+      const cells = participants.map((p, i) => {
+        if (i !== col) return '<div class="chat-trace-seq__cell"></div>';
+        if (row.type === 'round') {
+          const modelHtml = row.model ? renderSeqNode(row.model, { omitAgent: true }) : '';
+          const toolHtml = row.tools.length
+            ? `<div class="chat-trace-seq__stack">${row.tools.map((s) => renderSeqNode(s, { omitAgent: true })).join('')}</div>`
+            : '';
+          return `<div class="chat-trace-seq__cell chat-trace-seq__cell--active">
+            <div class="chat-trace-seq__split">
+              <div class="chat-trace-seq__sub">${modelHtml}</div>
+              <div class="chat-trace-seq__sub">${toolHtml}</div>
+            </div>
+          </div>`;
+        }
+        const node = renderSeqNode(row.stages[0], { omitAgent: inSplit });
+        if (inSplit) {
+          return `<div class="chat-trace-seq__cell chat-trace-seq__cell--active">
+            <div class="chat-trace-seq__split"><div class="chat-trace-seq__span">${node}</div></div>
+          </div>`;
+        }
+        return `<div class="chat-trace-seq__cell chat-trace-seq__cell--active">${node}</div>`;
+      }).join('');
+      return `<div class="chat-trace-seq__idx" data-stage="${escapeHtml(ids)}">${escapeHtml(idxLabel)}</div>${cells}`;
+    }).join('');
+    return `<div class="chat-trace-seq">
+      <div class="chat-trace-seq__meta">
+        <span class="authz-chip">总耗时 ${escapeHtml(formatDurationMs(totalMs))}</span>
+        <span class="authz-chip">${stages.length} 个节点</span>
+      </div>
+      <div class="chat-trace-seq__board" style="grid-template-columns:40px ${template}">
+        <div class="chat-trace-seq__corner"></div>
+        ${headerCells}
+        ${rows}
+      </div>
+    </div>`;
+  }
+
+  function openChatTraceDetailModal() {
+    const modal = document.getElementById('chatTraceDetailModal');
+    if (!modal) return;
+    modal.classList.add('open');
+    modal.setAttribute('aria-hidden', 'false');
+    document.body.style.overflow = 'hidden';
+  }
+
+  function closeChatTraceDetailModal() {
+    const modal = document.getElementById('chatTraceDetailModal');
+    if (!modal) return;
+    modal.classList.remove('open');
+    modal.setAttribute('aria-hidden', 'true');
+    document.body.style.overflow = '';
+  }
+
+  async function loadChatTraceDetail(id) {
+    const box = document.getElementById('chatTraceDetail');
+    if (!box || !id) return;
+    openChatTraceDetailModal();
+    const title = document.getElementById('chatTraceDetailTitle');
+    const subtitle = document.getElementById('chatTraceDetailSubtitle');
+    if (title) title.textContent = '会话流转详情';
+    if (subtitle) subtitle.textContent = '加载中…';
+    box.innerHTML = '<div class="doc-empty-hint">加载详情…</div>';
+    try {
+      const res = await apiFetch('/api/chat-logs/' + encodeURIComponent(id));
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(typeof data.detail === 'string' ? data.detail : (data.detail?.message || `加载失败 (${res.status})`));
+      }
+      const flowHtml = renderChatTraceFlow(data.flow || [], data.totalDurationMs);
+      const agentsHtml = renderChatTraceAgents(data.agents, data);
+      const apisHtml = renderChatTraceApis(data.apiCalls);
+      const toolsHtml = renderChatTraceToolTraces(data.toolTraces);
+      if (title) title.textContent = `会话流转详情 #${data.id}`;
+      if (subtitle) {
+        const agentLabel = (data.agents || []).map((a) => a.name).filter(Boolean).slice(0, 3).join(' / ')
+          || data.agentName
+          || '-';
+        const apiCount = (data.apiCalls || []).length;
+        subtitle.textContent = `${data.status || '-'} · ${data.path || '-'} · ${formatDurationMs(data.totalDurationMs)} · Agent ${agentLabel} · 接口 ${apiCount}`;
+      }
+      box.innerHTML = `
+        <div class="chat-trace-detail__head">
+          <div>
+            <strong>#${escapeHtml(String(data.id))}</strong>
+            <span class="authz-chip">${escapeHtml(data.status || '')}</span>
+            <span class="authz-chip">${escapeHtml(data.path || '')}</span>
+            ${data.agentName ? `<span class="authz-chip">${escapeHtml(data.agentName)}</span>` : ''}
+          </div>
+          <div class="chat-trace-detail__ids">
+            <div>用户：${escapeHtml(data.username || '-')}</div>
+            <div>会话：${escapeHtml(data.conversationId || '-')}</div>
+            <div>Request：${escapeHtml(data.requestId || '-')}</div>
+            <div>模型：${escapeHtml(data.model || '-')}</div>
+            <div>时间：${escapeHtml(data.createdAt || '-')}</div>
+          </div>
+        </div>
+        <div class="chat-trace-detail__section">
+          <h4>参与 Agent</h4>
+          ${agentsHtml}
+        </div>
+        <div class="chat-trace-detail__section">
+          <h4>调用接口 / 数据源</h4>
+          ${apisHtml}
+        </div>
+        <div class="chat-trace-detail__io">
+          <div>
+            <h4>发起内容</h4>
+            <pre>${escapeHtml(data.inputMessage || '')}</pre>
+          </div>
+          <div>
+            <h4>返回内容</h4>
+            <pre>${escapeHtml(data.outputAnswer || '')}</pre>
+          </div>
+        </div>
+        <h4>实际流转（时序定位）</h4>
+        ${flowHtml}
+        ${toolsHtml ? `<h4>工具轨迹</h4>${toolsHtml}` : ''}
+        ${data.error ? `<div class="chat-trace-error">错误：${escapeHtml(data.error)}</div>` : ''}
+      `;
+    } catch (error) {
+      if (subtitle) subtitle.textContent = '加载失败';
+      box.innerHTML = `<div class="doc-empty-hint">${escapeHtml(error.message || '加载失败')}</div>`;
+    }
+  }
+
+  async function loadChatTraceList() {
+    const box = document.getElementById('chatTraceList');
+    if (!box) return;
+    const q = document.getElementById('chatTraceSearch')?.value?.trim() || '';
+    const conversationId = document.getElementById('chatTraceConversationId')?.value?.trim() || '';
+    const username = document.getElementById('chatTraceUsername')?.value?.trim() || '';
+    const status = document.getElementById('chatTraceStatus')?.value || '';
+    const params = new URLSearchParams({ limit: '50' });
+    if (q) params.set('q', q);
+    if (conversationId) params.set('conversationId', conversationId);
+    if (username && isPlatformAdmin()) params.set('username', username);
+    if (status) params.set('status', status);
+    box.innerHTML = '<div class="doc-empty-hint">加载中…</div>';
+    try {
+      const res = await apiFetch('/api/chat-logs?' + params.toString());
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(typeof data.detail === 'string' ? data.detail : (data.detail?.message || `加载失败 (${res.status})`));
+      }
+      const items = data.items || [];
+      if (!items.length) {
+        box.innerHTML = '<div class="doc-empty-hint">暂无会话流转日志。发起对话后将出现在此。</div>';
+        return;
+      }
+      box.innerHTML = items.map((row) => {
+        const agents = Array.isArray(row.agents) ? row.agents : [];
+        const apis = Array.isArray(row.apiCalls) ? row.apiCalls : [];
+        const agentNames = agents.map((a) => a.name).filter(Boolean).slice(0, 3);
+        if (!agentNames.length && row.agentName) agentNames.push(row.agentName);
+        const apiNames = apis.map((c) => c.datasourceName || c.virtualTable || c.tool).filter(Boolean).slice(0, 3);
+        const moreAgents = Math.max(0, agents.length - agentNames.length);
+        const moreApis = Math.max(0, apis.length - apiNames.length);
+        return `
+        <button type="button" class="authz-perm-row chat-trace-row" data-log-id="${escapeHtml(String(row.id))}">
+          <div class="authz-perm-row__body">
+            <div class="authz-perm-row__title">
+              <span class="authz-perm-type">${escapeHtml(row.status || '')}</span>
+              <strong>${escapeHtml(row.username || '-')}</strong>
+              <span class="authz-chip">${escapeHtml(formatDurationMs(row.totalDurationMs))}</span>
+            </div>
+            <div class="authz-perm-row__meta">
+              <span class="authz-chip">${escapeHtml(row.path || '')}</span>
+              <span class="authz-chip">${escapeHtml(String(row.stageCount || 0))} 步</span>
+              <span title="${escapeHtml(row.conversationId || '')}">会话 ${escapeHtml((row.conversationId || '-').slice(0, 18))}</span>
+            </div>
+            <div class="chat-trace-row__tags">
+              <span class="chat-trace-row__tag-label">Agent</span>
+              ${agentNames.length
+                ? agentNames.map((n) => `<span class="authz-chip chat-trace-chip">${escapeHtml(n)}</span>`).join('')
+                  + (moreAgents ? `<span class="authz-chip">+${moreAgents}</span>` : '')
+                : '<span class="authz-chip chat-trace-chip is-muted">未记录</span>'}
+            </div>
+            <div class="chat-trace-row__tags">
+              <span class="chat-trace-row__tag-label">接口</span>
+              ${apiNames.length
+                ? apiNames.map((n) => `<span class="authz-chip chat-trace-chip">${escapeHtml(n)}</span>`).join('')
+                  + (moreApis ? `<span class="authz-chip">+${moreApis}</span>` : '')
+                : '<span class="authz-chip chat-trace-chip is-muted">无</span>'}
+            </div>
+            <div class="chat-trace-row__preview">${escapeHtml(row.inputPreview || '')}</div>
+          </div>
+        </button>`;
+      }).join('');
+      box.querySelectorAll('.chat-trace-row').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          box.querySelectorAll('.chat-trace-row').forEach((el) => el.classList.remove('is-active'));
+          btn.classList.add('is-active');
+          loadChatTraceDetail(btn.dataset.logId);
+        });
+      });
+    } catch (error) {
+      box.innerHTML = `<div class="doc-empty-hint">${escapeHtml(error.message || '加载失败')}</div>`;
+    }
+  }
+
+  function initChatTracePanel() {
+    const userInput = document.getElementById('chatTraceUsername');
+    if (userInput) userInput.hidden = !isPlatformAdmin();
+    loadChatTraceList();
+    const refresh = document.getElementById('chatTraceRefreshBtn');
+    const search = document.getElementById('chatTraceSearch');
+    const conv = document.getElementById('chatTraceConversationId');
+    const status = document.getElementById('chatTraceStatus');
+    const closeBtn = document.getElementById('closeChatTraceDetail');
+    const detailModal = document.getElementById('chatTraceDetailModal');
+    if (closeBtn && !closeBtn.dataset.bound) {
+      closeBtn.dataset.bound = '1';
+      closeBtn.addEventListener('click', closeChatTraceDetailModal);
+    }
+    if (detailModal && !detailModal.dataset.bound) {
+      detailModal.dataset.bound = '1';
+      detailModal.addEventListener('click', (event) => {
+        if (event.target === detailModal) closeChatTraceDetailModal();
+      });
+      document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && detailModal.classList.contains('open')) {
+          closeChatTraceDetailModal();
+        }
+      });
+    }
+    if (refresh && !refresh.dataset.bound) {
+      refresh.dataset.bound = '1';
+      refresh.addEventListener('click', loadChatTraceList);
+    }
+    [search, conv, userInput, status].forEach((el) => {
+      if (!el || el.dataset.bound) return;
+      el.dataset.bound = '1';
+      el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'keydown', (ev) => {
+        if (el.tagName === 'SELECT' || ev.key === 'Enter') loadChatTraceList();
+      });
+    });
+  }
+
   window.openSettings = openSettings;
   window.closeSettings = closeSettings;
   window.switchToPanel = switchToPanel;
@@ -5137,6 +8234,11 @@ export function initApp() {
   sidebarOverlay?.addEventListener('click', closeSidebar);
   sendBtn?.addEventListener('click', sendMessage);
   queryInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && isConversationPending(currentConversationId)) {
+      e.preventDefault();
+      abortChat(currentConversationId);
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       sendMessage();
@@ -5206,6 +8308,19 @@ export function initApp() {
   });
 
   document.getElementById('saveToolSettingsBtn')?.addEventListener('click', saveToolSettingsFromForm);
+  document.getElementById('saveSandboxSettingsBtn')?.addEventListener('click', saveSandboxSettingsFromForm);
+  document.getElementById('testSandboxBtn')?.addEventListener('click', testSandboxSettings);
+  document.getElementById('addSandboxLibBtn')?.addEventListener('click', addSandboxLibraryFromForm);
+  document.getElementById('sandboxLibraryList')?.addEventListener('click', (event) => {
+    const button = event.target.closest('.sandbox-lib-remove');
+    if (!button || !(typeof isPlatformAdmin === 'function' && isPlatformAdmin())) return;
+    const packageName = button.dataset.package || '';
+    sandboxSettings = {
+      ...sandboxSettings,
+      libraries: normalizeSandboxLibraries(sandboxSettings.libraries).filter((item) => item.package !== packageName),
+    };
+    renderSandboxLibraries();
+  });
   document.getElementById('toolResetBtn')?.addEventListener('click', resetToolSettings);
   document.getElementById('toolEnableAllBtn')?.addEventListener('click', () => {
     setBuiltinToolsEnabled(() => true, true);
@@ -5273,12 +8388,39 @@ export function initApp() {
     document.getElementById(id)?.addEventListener('input', invalidateMcpVerification);
   });
 
-  document.getElementById('mcpList')?.addEventListener('click', (event) => {
+  document.getElementById('mcpList')?.addEventListener('click', async (event) => {
     const button = event.target.closest('[data-mcp-action]');
     if (!button) return;
     const item = mcpConfigs.find((entry) => entry.id === button.dataset.id);
     if (!item) return;
-    if (button.dataset.mcpAction === 'toggle') item.enabled = item.enabled === false;
+    if (button.dataset.mcpAction === 'toggle') {
+      item.enabled = item.enabled === false;
+      persistMcpData();
+      initMcpPanel();
+      initOverview();
+      showAppToast(item.enabled === false ? '已下线（仅本人不可用）' : '已上线（仅本人可用）', 'ok');
+      return;
+    }
+    if (button.dataset.mcpAction === 'publish') {
+      try {
+        button.disabled = true;
+        await publishToMarket({
+          resourceType: 'mcp',
+          sourceId: item.id,
+          name: item.name,
+          description: item.description || '',
+          payload: { mcpJson: item.mcpJson || {}, description: item.description || '' },
+          tags: normalizeDataTags(item.tags),
+        });
+        renderMcpList();
+        showAppToast('已提交发布，等待管理员审批', 'ok');
+      } catch (error) {
+        showAppToast('发布失败：' + (error.message || error), 'error');
+      } finally {
+        button.disabled = false;
+      }
+      return;
+    }
     if (button.dataset.mcpAction === 'edit') {
       openMcpModal(item);
       return;
@@ -5292,7 +8434,20 @@ export function initApp() {
     initOverview();
   });
 
-  document.getElementById('mcpMarketGrid')?.addEventListener('click', (event) => {
+  document.getElementById('mcpMarketGrid')?.addEventListener('click', async (event) => {
+    const sharedInstall = event.target.closest('.btn-install-shared-mcp');
+    if (sharedInstall && !sharedInstall.disabled) {
+      try {
+        sharedInstall.disabled = true;
+        const result = await installFromMarket(sharedInstall.dataset.listingId);
+        showAppToast(result.message || 'MCP 已安装', 'ok');
+        initMcpPanel();
+      } catch (error) {
+        sharedInstall.disabled = false;
+        showAppToast('安装失败：' + (error.message || error), 'error');
+      }
+      return;
+    }
     const install = event.target.closest('.btn-install-mcp');
     if (install && !install.disabled) {
       const card = install.closest('.mcp-market-card');
@@ -5345,11 +8500,37 @@ export function initApp() {
   document.getElementById('closeAddSkill')?.addEventListener('click', closeSkillModal);
   document.getElementById('cancelAddSkill')?.addEventListener('click', closeSkillModal);
   document.getElementById('saveSkillBtn')?.addEventListener('click', saveSkillFromModal);
+  document.getElementById('optimizeSkillPromptBtn')?.addEventListener('click', () => {
+    void optimizeSkillPromptFromModal();
+  });
 
   document.getElementById('addAgentBtn')?.addEventListener('click', () => openAgentModal());
   document.getElementById('closeAddAgent')?.addEventListener('click', closeAgentModal);
   document.getElementById('cancelAddAgent')?.addEventListener('click', closeAgentModal);
   document.getElementById('saveAgentBtn')?.addEventListener('click', saveAgentFromModal);
+  paintAgentTags = bindDataTagEditor(
+    'agentTagChips',
+    'agentTagInput',
+    'agentTagSuggest',
+    () => agentDraftTags,
+    (tags) => { agentDraftTags = tags; },
+  );
+  paintDsTags = bindDataTagEditor(
+    'dsTagChips',
+    'dsTagInput',
+    'dsTagSuggest',
+    () => dsDraftTags,
+    (tags) => { dsDraftTags = tags; },
+  );
+  paintMcpTags = bindDataTagEditor(
+    'mcpTagChips',
+    'mcpTagInput',
+    'mcpTagSuggest',
+    () => mcpDraftTags,
+    (tags) => { mcpDraftTags = tags; },
+  );
+  paintAgentTags();
+  paintDsTags();
   document.getElementById('addAgentModal')?.addEventListener('click', (event) => {
     if (event.target === event.currentTarget) closeAgentModal();
   });
@@ -5357,13 +8538,51 @@ export function initApp() {
     radio.addEventListener('change', updateAgentStatusOptions);
   });
   document.getElementById('agentSearchInput')?.addEventListener('input', renderAgentList);
-  document.getElementById('agentList')?.addEventListener('click', (event) => {
+  document.getElementById('agentTagFilter')?.addEventListener('change', renderAgentList);
+  document.getElementById('agentList')?.addEventListener('click', async (event) => {
     const button = event.target.closest('[data-agent-action]');
     if (!button) return;
     const item = agentConfigs.find((entry) => entry.id === button.dataset.id);
     if (!item) return;
     const action = button.dataset.agentAction;
-    if (action === 'toggle') item.enabled = item.enabled === false;
+    if (action === 'toggle') {
+      item.enabled = item.enabled === false;
+      persistAgentData();
+      initAgentPanel();
+      updateChatAgentOptions();
+      updateCurrentModelLabel();
+      showAppToast(item.enabled === false ? '已下线（仅本人不可用）' : '已上线（仅本人可用）', 'ok');
+      return;
+    }
+    if (action === 'publish') {
+      try {
+        button.disabled = true;
+        await publishToMarket({
+          resourceType: 'agent',
+          sourceId: item.id,
+          name: item.name,
+          description: item.description || '',
+          payload: {
+            description: item.description || '',
+            tags: normalizeDataTags(item.tags),
+            skillIds: item.skillIds || [],
+            knowledgeBaseIds: item.knowledgeBaseIds || [],
+            dataSourceIds: item.dataSourceIds || [],
+            mcpIds: item.mcpServerIds || item.mcpIds || [],
+            modelId: item.modelId || '',
+            toolConfig: item.toolPolicy || item.toolConfig || {},
+          },
+          tags: normalizeDataTags(item.tags),
+        });
+        renderAgentList();
+        showAppToast('已提交发布，等待管理员审批', 'ok');
+      } catch (error) {
+        showAppToast('发布失败：' + (error.message || error), 'error');
+      } finally {
+        button.disabled = false;
+      }
+      return;
+    }
     if (action === 'edit') {
       openAgentModal(item);
       return;
@@ -5385,12 +8604,43 @@ export function initApp() {
     radio.addEventListener('change', updateSkillStatusOptions);
   });
 
-  document.getElementById('skillList')?.addEventListener('click', (event) => {
+  document.getElementById('skillList')?.addEventListener('click', async (event) => {
     const button = event.target.closest('[data-skill-action]');
     if (!button) return;
     const item = skillConfigs.find((entry) => entry.id === button.dataset.id);
     if (!item) return;
-    if (button.dataset.skillAction === 'toggle') item.enabled = item.enabled === false;
+    if (button.dataset.skillAction === 'toggle') {
+      item.enabled = item.enabled === false;
+      persistSkillData();
+      initSkillPanel();
+      initOverview();
+      showAppToast(item.enabled === false ? '已下线（仅本人不可用）' : '已上线（仅本人可用）', 'ok');
+      return;
+    }
+    if (button.dataset.skillAction === 'publish') {
+      try {
+        button.disabled = true;
+        await publishToMarket({
+          resourceType: 'skill',
+          sourceId: item.id,
+          name: item.name,
+          description: item.description || '',
+          payload: {
+            prompt: item.prompt || '',
+            description: item.description || '',
+            name: item.name,
+          },
+          tags: normalizeDataTags(item.tags),
+        });
+        renderSkillList();
+        showAppToast('已提交发布，等待管理员审批', 'ok');
+      } catch (error) {
+        showAppToast('发布失败：' + (error.message || error), 'error');
+      } finally {
+        button.disabled = false;
+      }
+      return;
+    }
     if (button.dataset.skillAction === 'edit') {
       openSkillModal(item);
       return;
@@ -5404,7 +8654,20 @@ export function initApp() {
     initOverview();
   });
 
-  document.getElementById('panel-skill')?.addEventListener('click', (event) => {
+  document.getElementById('panel-skill')?.addEventListener('click', async (event) => {
+    const sharedInstall = event.target.closest('.btn-install-shared-skill');
+    if (sharedInstall && !sharedInstall.disabled) {
+      try {
+        sharedInstall.disabled = true;
+        const result = await installFromMarket(sharedInstall.dataset.listingId);
+        showAppToast(result.message || 'Skill 已安装', 'ok');
+        initSkillPanel();
+      } catch (error) {
+        sharedInstall.disabled = false;
+        showAppToast('安装失败：' + (error.message || error), 'error');
+      }
+      return;
+    }
     const install = event.target.closest('.btn-install-skill');
     if (install && !install.disabled) {
       const card = install.closest('.skill-market-card');
@@ -5456,9 +8719,76 @@ export function initApp() {
     renderSkillMarket();
   });
 
-  document.getElementById('addModelBtn')?.addEventListener('click', openAddModel);
-  document.getElementById('closeAddModel')?.addEventListener('click', closeAddModel);
-  document.getElementById('cancelAddModel')?.addEventListener('click', closeAddModel);
+  document.getElementById('closeAddGatewayProvider')?.addEventListener('click', closeAddGatewayProvider);
+  document.getElementById('cancelAddGatewayProvider')?.addEventListener('click', closeAddGatewayProvider);
+  document.getElementById('addGatewayProviderBtn')?.addEventListener('click', openAddGatewayProvider);
+  document.getElementById('addGatewayRouteBtn')?.addEventListener('click', openAddGatewayRoute);
+  document.getElementById('addGatewayModelBtn')?.addEventListener('click', openAddGatewayModel);
+  document.getElementById('closeEditGatewayModel')?.addEventListener('click', closeEditGatewayModel);
+  document.getElementById('cancelEditGatewayModel')?.addEventListener('click', closeEditGatewayModel);
+  document.getElementById('saveGatewayModelBtn')?.addEventListener('click', saveGatewayModel);
+  document.getElementById('testGatewayModelBtn')?.addEventListener('click', () => {
+    const editId = (document.getElementById('gwModelEditId')?.value || '').trim();
+    testGatewayLogicalModel(editId);
+  });
+  document.getElementById('gwModelProvider')?.addEventListener('change', () => {
+    fillGwModelUpstreamOptions('');
+    applyGwUpstreamToIdentity();
+  });
+  document.getElementById('gwModelUpstream')?.addEventListener('change', () => {
+    syncGwModelUpstreamCustom();
+    applyGwUpstreamToIdentity();
+  });
+  document.getElementById('gwModelUpstreamCustom')?.addEventListener('input', applyGwUpstreamToIdentity);
+  document.getElementById('gwModelId')?.addEventListener('input', (e) => {
+    if (e.target.value.trim()) e.target.dataset.touched = '1';
+    else delete e.target.dataset.touched;
+  });
+  document.getElementById('gwModelDisplay')?.addEventListener('input', (e) => {
+    if (e.target.value.trim()) e.target.dataset.touched = '1';
+    else delete e.target.dataset.touched;
+  });
+  document.getElementById('closeEditGatewayRoute')?.addEventListener('click', closeEditGatewayRoute);
+  document.getElementById('cancelEditGatewayRoute')?.addEventListener('click', closeEditGatewayRoute);
+  document.getElementById('saveGatewayRouteBtn')?.addEventListener('click', saveGatewayRoute);
+  document.getElementById('gwRouteModelAddBtn')?.addEventListener('click', addGwRouteModelFromInput);
+  document.getElementById('gwRouteModelsExtra')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      addGwRouteModelFromInput();
+    }
+  });
+  document.getElementById('gwRouteModelPick')?.addEventListener('click', (e) => {
+    const addBtn = e.target.closest('[data-route-add]');
+    if (addBtn) {
+      addGwRouteModel(addBtn.getAttribute('data-route-add'));
+      return;
+    }
+    const row = e.target.closest('.gw-route-order-row');
+    if (!row) return;
+    const index = Number(row.getAttribute('data-index'));
+    if (e.target.closest('[data-route-remove]')) {
+      removeGwRouteModel(index);
+      return;
+    }
+    const moveBtn = e.target.closest('[data-route-move]');
+    if (moveBtn && !moveBtn.disabled) {
+      moveGwRouteModel(index, Number(moveBtn.getAttribute('data-route-move')));
+    }
+  });
+  document.getElementById('testGatewayProviderBtn')?.addEventListener('click', testGatewayProviderConnection);
+  document.getElementById('saveGatewayProviderBtn')?.addEventListener('click', saveGatewayProvider);
+  document.getElementById('gwProviderModelAddBtn')?.addEventListener('click', addCustomGwProviderModel);
+  document.getElementById('gwProviderModelCustom')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      addCustomGwProviderModel();
+    }
+  });
+  document.getElementById('gwProviderGrid')?.addEventListener('click', (e) => {
+    const chip = e.target.closest('.provider-chip');
+    if (chip) selectGwProvider(chip.dataset.provider);
+  });
 
   document.getElementById('providerGrid')?.addEventListener('click', (e) => {
     const chip = e.target.closest('.provider-chip');
@@ -5495,38 +8825,8 @@ export function initApp() {
   });
 
   document.getElementById('saveModelBtn')?.addEventListener('click', () => {
-    if (!selectedProviderId) { showAddModelTest('error', '请先选择厂商'); return; }
-    const providerName = getFieldValue('modelProviderName');
-    const name = getSelectedModelName();
-    const displayName = getFieldValue('modelDisplayName') || name;
-    const apiKey = getFieldValue('modelApiKey');
-    const baseUrl = getFieldValue('modelBaseUrl');
-    if (!providerName) { showAddModelTest('error', '请填写供应商名称'); return; }
-    if (!name) { showAddModelTest('error', '请选择或填写模型名称'); return; }
-    if (!baseUrl) { showAddModelTest('error', '请填写官方连接(Base URL)'); return; }
-
-    const wasEmpty = models.length === 0;
-    const model = {
-      id: 'model_' + Date.now(),
-      provider: selectedProviderId,
-      providerName,
-      name,
-      displayName,
-      apiKey,
-      baseUrl,
-      status: 'pending',
-      active: false,
-    };
-    models.push(model);
-    if (wasEmpty) {
-      activeModelId = model.id;
-      model.active = true;
-    }
-    persistModels();
     closeAddModel();
-    renderModelList();
-    updateCurrentModelLabel();
-    initOverview();
+    showAppToast('已改为仅使用平台模型，个人 API Key 模型已停用', 'warn');
   });
 
   modelListEl?.addEventListener('click', (e) => {
@@ -5541,77 +8841,189 @@ export function initApp() {
     }
     if (action === 'test-platform') {
       testPlatformConnection(id);
-      return;
-    }
-    if (action === 'activate') {
-      setActiveModel(id);
-    }
-    if (action === 'test') testConnection(id);
-    if (action === 'delete') {
-      const model = models.find((m) => m.id === id);
-      if (!confirm('确定删除模型「' + (model?.displayName || model?.name || '') + '」？')) return;
-      models = models.filter((m) => m.id !== id);
-      if (activeModelId === id) {
-        activeModelId = models[0]?.id || platformModels[0]?.id || null;
-        models.forEach((m) => { m.active = m.id === activeModelId; });
-        platformModels.forEach((m) => { m.active = m.id === activeModelId; });
-      }
-      persistModels();
-      renderModelList();
-      updateCurrentModelLabel();
-      initOverview();
     }
   });
 
   document.getElementById('addDsBtn')?.addEventListener('click', openAddDs);
   document.getElementById('closeAddDs')?.addEventListener('click', closeAddDs);
   document.getElementById('cancelAddDs')?.addEventListener('click', closeAddDs);
+  document.getElementById('closeDsTest')?.addEventListener('click', closeDsTestModal);
+  document.getElementById('cancelDsTest')?.addEventListener('click', closeDsTestModal);
+  document.getElementById('runDsTestBtn')?.addEventListener('click', runDsInterfaceTest);
+  document.getElementById('dsTestModal')?.addEventListener('click', (event) => {
+    if (event.target === event.currentTarget) closeDsTestModal();
+  });
 
   document.getElementById('dsType')?.addEventListener('change', (e) => {
     const type = e.target.value;
     const port = document.getElementById('dsPort');
     if (port && DEFAULT_PORTS[type]) port.value = DEFAULT_PORTS[type];
     syncDsTypeExtras(type);
+    if (isApiDs(type)) applyDsCatalogDefaults(document.getElementById('dsCatalog')?.value || 'dws_dac_cost_product_v2_m');
   });
 
-  document.getElementById('saveDsBtn')?.addEventListener('click', async () => {
+  document.getElementById('dsCatalog')?.addEventListener('change', (e) => {
+    applyDsCatalogDefaults(e.target.value, { fillUrl: true, resetSchema: e.target.value !== 'custom' });
+  });
+
+  document.getElementById('dsDocPickBtn')?.addEventListener('click', () => {
+    document.getElementById('dsDocFile')?.click();
+  });
+  document.getElementById('dsDocFile')?.addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) importDsApiDoc(file);
+  });
+
+  function collectDsPayload() {
     const type = document.getElementById('dsType')?.value;
     const name = document.getElementById('dsName')?.value.trim();
-    const host = document.getElementById('dsHost')?.value.trim();
-    if (!type || !name || !host) {
-      showAddDsTest('error', '请填写类型、名称和 Host');
-      return;
+    if (isApiDs(type)) {
+      const url = document.getElementById('dsUrl')?.value.trim();
+      const catalogId = document.getElementById('dsCatalog')?.value || 'dws_dac_cost_product_v2_m';
+      const token = document.getElementById('dsToken')?.value || '';
+      const extra = {
+        catalog: catalogId,
+        method: String(dsSchemaDraft.method || 'POST').toUpperCase() || 'POST',
+        content_type: 'application/json',
+        description: dsSchemaDraft.description || '',
+        virtual_table: dsSchemaDraft.virtual_table || '',
+        default_page_size: Number(dsSchemaDraft.default_page_size || 10) || 10,
+        token_in: dsSchemaDraft.token_in || 'body',
+        token_field: dsSchemaDraft.token_field || 'token',
+        result_codes: dsSchemaDraft.result_codes || {},
+        defaults: {
+          queryType: document.getElementById('dsQueryType')?.value || 'page',
+          source: document.getElementById('dsApiSource')?.value.trim() || '',
+        },
+        request_params: (dsSchemaDraft.request_params || [])
+          .map(normalizeDsParam)
+          .filter((item) => item.name),
+        response_fields: (dsSchemaDraft.response_fields || [])
+          .map(normalizeDsField)
+          .filter((item) => item.name),
+      };
+      return {
+        type: 'api',
+        name,
+        host: url,
+        port: '',
+        database: catalogId === 'custom' ? '' : catalogId,
+        username: '',
+        password: token,
+        extra: JSON.stringify(extra),
+        query_only: true,
+        tags: normalizeDataTags(dsDraftTags),
+      };
     }
-    const payload = {
+    if (isCliDs(type)) {
+      const command = document.getElementById('dsCliCommand')?.value.trim() || '';
+      const argsText = document.getElementById('dsCliArgs')?.value.trim() || '';
+      let env = {};
+      const envRaw = document.getElementById('dsCliEnv')?.value.trim() || '';
+      if (envRaw) {
+        try {
+          const parsed = JSON.parse(envRaw);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('环境变量须为 JSON 对象');
+          }
+          env = parsed;
+        } catch (error) {
+          const err = new Error(error.message || '环境变量 JSON 无效');
+          err.code = 'cli_env';
+          throw err;
+        }
+      }
+      const timeoutRaw = Number(document.getElementById('dsCliTimeout')?.value || 60);
+      const extra = {
+        command,
+        args: argsText,
+        cwd: document.getElementById('dsCliCwd')?.value.trim() || '',
+        env,
+        timeout: Number.isFinite(timeoutRaw) ? timeoutRaw : 60,
+        output_format: document.getElementById('dsCliOutputFormat')?.value || 'json_auto',
+        shell: Boolean(document.getElementById('dsCliShell')?.checked),
+      };
+      return {
+        type: 'cli',
+        name,
+        host: command,
+        port: '',
+        database: '',
+        username: '',
+        password: '',
+        extra: JSON.stringify(extra),
+        query_only: true,
+        tags: normalizeDataTags(dsDraftTags),
+      };
+    }
+    return {
       type,
       name,
-      host,
+      host: document.getElementById('dsHost')?.value.trim() || '',
       port: document.getElementById('dsPort')?.value || DEFAULT_PORTS[type] || '',
       database: document.getElementById('dsDatabase')?.value.trim() || '',
       username: document.getElementById('dsUser')?.value.trim() || '',
       password: document.getElementById('dsPassword')?.value || '',
       extra: document.getElementById('dsExtra')?.value.trim() || '',
       query_only: Boolean(document.getElementById('dsQueryOnly')?.checked),
+      tags: normalizeDataTags(dsDraftTags),
     };
+  }
+
+  document.getElementById('saveDsBtn')?.addEventListener('click', async () => {
+    let payload;
+    try {
+      payload = collectDsPayload();
+    } catch (error) {
+      showAddDsTest('error', error.message || '表单校验失败');
+      return;
+    }
+    if (!payload.type || !payload.name || !payload.host) {
+      const tip = isApiDs(payload.type)
+        ? '请填写名称和接口地址'
+        : (isCliDs(payload.type) ? '请填写名称和 CLI 命令' : '请填写类型、名称和 Host');
+      showAddDsTest('error', tip);
+      return;
+    }
+    if (isApiDs(payload.type) && !payload.password && !editingDsId) {
+      showAddDsTest('error', '请填写应用 token');
+      return;
+    }
     const btn = document.getElementById('saveDsBtn');
     if (btn) { btn.disabled = true; btn.textContent = '保存中...'; }
     try {
       const isEdit = Boolean(editingDsId);
+      let saved;
       if (isEdit) {
-        await datasourceApi('/' + editingDsId, {
+        saved = await datasourceApi('/' + editingDsId, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
       } else {
-        await datasourceApi('', {
+        saved = await datasourceApi('', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
       }
+      const savedId = saved?.id;
       closeAddDs();
+      rememberDataTags(payload.tags);
+      // 清除筛选，避免标签/类型过滤把新增项挡住（刷新后筛选重置才会看到）
+      resetDsListFilters();
+      if (saved) upsertDataSourceLocal(saved);
+      // 确保仍停留在数据接入面板（不走 switchToPanel，避免重复异步加载竞态）
+      document.querySelectorAll('.modal-panel').forEach((panel) => {
+        const id = panel.id.replace('panel-', '');
+        panel.classList.toggle('active', id === 'datasource');
+      });
+      settingsModal?.querySelectorAll('.modal-nav-item').forEach((item) => {
+        item.classList.toggle('active', item.dataset.panel === 'datasource');
+      });
+      if (modalTitleEl) modalTitleEl.textContent = NAV_TITLES.datasource || '数据接入';
       await loadDataSourcesFromApi();
+      renderDataSourceList({ highlightId: savedId });
       showAppToast(isEdit ? '数据源已更新' : '数据源已保存', 'ok');
     } catch (error) {
       showAddDsTest('error', '保存失败：' + (error.message || error));
@@ -5621,35 +9033,61 @@ export function initApp() {
   });
 
   document.getElementById('testDsBtn')?.addEventListener('click', async () => {
-    const type = document.getElementById('dsType')?.value;
-    const host = document.getElementById('dsHost')?.value.trim();
-    if (!type || !host) {
-      showAddDsTest('error', '请先填写类型和 Host');
+    let payload;
+    try {
+      payload = collectDsPayload();
+    } catch (error) {
+      showAddDsTest('error', error.message || '表单校验失败');
+      return;
+    }
+    if (!payload.type || !payload.host) {
+      const tip = isApiDs(payload.type)
+        ? '请先填写接口地址'
+        : (isCliDs(payload.type) ? '请先填写 CLI 命令' : '请先填写类型和 Host');
+      showAddDsTest('error', tip);
+      return;
+    }
+    if (isApiDs(payload.type)) {
+      if (!payload.password && !editingDsId) {
+        showAddDsTest('error', '请先填写应用 token');
+        return;
+      }
+      openDsTestModal({
+        ds: editingDsId ? dataSources.find((item) => String(item.id) === String(editingDsId)) : { name: payload.name },
+        draftPayload: payload,
+      });
       return;
     }
     const btn = document.getElementById('testDsBtn');
     if (btn) { btn.disabled = true; btn.textContent = '测试中...'; }
     markSaveReady('saveDsBtn', false);
-    showAddDsTest('', '正在测试数据源连接...');
+    showAddDsTest('', isCliDs(payload.type) ? '正在执行 CLI 测试...' : '正在测试连接...');
     try {
-      await datasourceApi('/test', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          type,
-          host,
-          port: document.getElementById('dsPort')?.value || '',
-          database: document.getElementById('dsDatabase')?.value.trim() || '',
-          username: document.getElementById('dsUser')?.value.trim() || '',
-          password: document.getElementById('dsPassword')?.value || '',
-          extra: document.getElementById('dsExtra')?.value.trim() || '',
-        }),
-      });
+      if (editingDsId && !payload.password && !isCliDs(payload.type)) {
+        await datasourceApi('/' + editingDsId + '/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+      } else if (editingDsId && isCliDs(payload.type)) {
+        // Persist draft config via /test with payload body (same as create-time test)
+        await datasourceApi('/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+      } else {
+        await datasourceApi('/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+      }
       markSaveReady('saveDsBtn', true);
-      showAddDsTest('ok', '连接成功，可以保存该数据源');
+      showAddDsTest('ok', isCliDs(payload.type) ? 'CLI 执行成功' : '连接成功');
     } catch (error) {
       markSaveReady('saveDsBtn', false);
-      showAddDsTest('error', '连接失败：' + (error.message || error));
+      showAddDsTest('error', '测试失败：' + (error.message || error));
     } finally {
       if (btn) { btn.disabled = false; btn.textContent = '测试连接'; }
     }
@@ -5657,12 +9095,52 @@ export function initApp() {
 
   document.getElementById('dsSearchInput')?.addEventListener('input', debounce(renderDataSourceList, 180));
   document.getElementById('dsTypeFilter')?.addEventListener('change', renderDataSourceList);
+  document.getElementById('dsTagFilter')?.addEventListener('change', renderDataSourceList);
 
   dsListEl?.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-ds-action]');
     if (!btn) return;
     const id = btn.dataset.id;
     const action = btn.dataset.dsAction;
+    if (action === 'toggle-online') {
+      const next = !isDatasourceOnline(id);
+      setDatasourceOnline(id, next);
+      renderDataSourceList();
+      showAppToast(next ? '数据源已上线（仅本人可用）' : '数据源已下线', 'ok');
+      return;
+    }
+    if (action === 'publish') {
+      const ds = dataSources.find((d) => String(d.id) === String(id));
+      if (!ds) return;
+      try {
+        btn.disabled = true;
+        await publishToMarket({
+          resourceType: 'datasource',
+          sourceId: String(ds.id),
+          name: ds.name,
+          description: ds.host || '',
+          payload: {
+            name: ds.name,
+            type: ds.type,
+            host: ds.host,
+            port: ds.port,
+            database: ds.database,
+            username: ds.username,
+            extra: ds.extra,
+            query_only: isDsQueryOnly(ds),
+            tags: dsTagsOf(ds),
+          },
+          tags: dsTagsOf(ds),
+        });
+        renderDataSourceList();
+        showAppToast('已提交发布，等待管理员审批', 'ok');
+      } catch (error) {
+        showAppToast('发布失败：' + (error.message || error), 'error');
+      } finally {
+        btn.disabled = false;
+      }
+      return;
+    }
     if (action === 'edit') {
       const ds = dataSources.find((d) => String(d.id) === String(id));
       openEditDs(ds);
@@ -5670,7 +9148,7 @@ export function initApp() {
     }
     if (action === 'toggle-query-only') {
       const ds = dataSources.find((d) => String(d.id) === String(id));
-      if (!ds) return;
+      if (!ds || isApiDs(ds) || isCliDs(ds)) return;
       const nextOnly = !isDsQueryOnly(ds);
       const label = btn.querySelector('span');
       try {
@@ -5713,12 +9191,21 @@ export function initApp() {
       return;
     }
     if (action === 'test') {
+      const ds = dataSources.find((d) => String(d.id) === String(id));
+      if (isApiDs(ds)) {
+        openDsTestModal({ ds });
+        return;
+      }
       const label = btn.querySelector('span');
       try {
         btn.disabled = true;
         btn.classList.add('is-loading');
         if (label) label.textContent = '测试中';
-        await datasourceApi('/' + id + '/test', { method: 'POST' });
+        await datasourceApi('/' + id + '/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
         await loadDataSourcesFromApi();
         showAppToast('数据源连接成功', 'ok');
       } catch (error) {
@@ -5752,6 +9239,7 @@ export function initApp() {
       if (key === 'dp' && tab === 'logs') loadPipelineRuns();
       if (key === 'dp' && tab === 'tasks') loadPipelines();
       if (key === 'perm' && tab === 'approval') loadApprovalList();
+      if (key === 'perm' && tab === 'market') loadMarketApprovalList();
       if (key === 'perm' && tab === 'users') initUsersPanel();
       if (key === 'perm' && tab === 'audit') renderApprovalAuditList();
     });
@@ -6044,15 +9532,11 @@ export function initApp() {
   function applyWorkspaceToMemory() {
     models = loadModels();
     window.models = models;
-    activeModelId = localStorage.getItem('active_model_id') || (models.find((m) => m.active)?.id) || null;
+    discardPersonalModels();
+    activeModelId = localStorage.getItem('active_model_id') || null;
     mcpConfigs = loadStoredArray('user_mcp_configs');
     skillConfigs = loadStoredArray('user_skill_configs');
-    agentConfigs = loadStoredArray('user_agent_configs').map((item) => {
-      if (!item || typeof item !== 'object') return item;
-      const next = { ...item };
-      delete next.modelId;
-      return next;
-    });
+    agentConfigs = loadStoredArray('user_agent_configs');
     activeAgentId = localStorage.getItem('active_agent_id') || '';
     mcpMarketState = loadStoredObject('mcp_market_state');
     skillMarketState = loadStoredObject('skill_market_state');
@@ -6225,6 +9709,15 @@ export function initApp() {
     showAppToast(`欢迎，${currentAuthUser?.display_name || username}`, 'ok');
     if (document.getElementById('panel-permission')?.classList.contains('active')) {
       initPermissionPanel();
+    }
+    if (document.getElementById('panel-gateway-usage')?.classList.contains('active')) {
+      initGatewayUsagePanel();
+    }
+    if (document.getElementById('panel-chat-trace')?.classList.contains('active')) {
+      initChatTracePanel();
+    }
+    if (document.getElementById('panel-gateway')?.classList.contains('active')) {
+      initGatewayAdminPanel();
     }
     loadKnowledgeBases();
     loadDataSourcesFromApi();
@@ -6573,6 +10066,85 @@ export function initApp() {
               <button class="approval-action-btn view" type="button" data-approval-action="view" data-id="${p.id}">查看</button>
               ${canAct ? `<button class="approval-action-btn approve" type="button" data-approval-action="approve" data-id="${p.id}">批准</button>` : ''}
               ${canAct ? `<button class="approval-action-btn reject" type="button" data-approval-action="reject" data-id="${p.id}">驳回</button>` : ''}
+            </div>
+          </article>`;
+      }).join('');
+    } catch (error) {
+      list.innerHTML = `<div class="perm-empty"><h4>加载失败</h4><p class="error-text">${escapeHtml(error.message || error)}</p></div>`;
+    }
+  }
+
+  async function loadMarketApprovalList() {
+    const list = document.getElementById('marketApprovalList');
+    const countEl = document.getElementById('marketPendingCount');
+    const hint = document.getElementById('marketApprovalAdminHint');
+    if (!list) return;
+    syncPlatformRoleUi();
+    const admin = isPlatformAdmin();
+    if (hint) {
+      hint.textContent = admin
+        ? '管理员可批准 / 驳回 / 市场下线；卡片展示资源类型与业务标签。'
+        : '当前为普通用户，仅可查看本人提交；批准 / 驳回需管理员账号。';
+    }
+    const typeFilter = document.getElementById('marketApprovalTypeFilter')?.value || '';
+    const statusFilter = document.getElementById('marketApprovalStatusFilter')?.value;
+    try {
+      const params = new URLSearchParams();
+      if (typeFilter) params.set('type', typeFilter);
+      if (statusFilter) params.set('status', statusFilter);
+      if (!admin) params.set('mine', '1');
+      const qs = params.toString() ? ('?' + params.toString()) : '';
+      const rows = await marketApi('/listings' + qs);
+      const pending = await marketApi(admin ? '/pending' : '/listings?mine=1&status=pending_approval');
+      const pendingCount = Array.isArray(pending) ? pending.length : 0;
+      if (countEl) {
+        countEl.textContent = String(pendingCount);
+        countEl.dataset.count = String(pendingCount);
+      }
+      if (!Array.isArray(rows) || !rows.length) {
+        list.innerHTML = `
+          <div class="perm-empty">
+            <h4>暂无市场审批项</h4>
+            <p>在 Skill / MCP / Agent / 数据源中点击「发布」后会出现在此。</p>
+          </div>`;
+        return;
+      }
+      list.innerHTML = rows.map((item) => {
+        const typeLabel = MARKET_TYPE_LABELS[item.resource_type] || item.resource_type;
+        const st = item.publish_status || '';
+        const stClass = st === 'pending_approval' ? 'pending' : (st === 'approved' ? 'active' : (st === 'rejected' ? 'rejected' : 'draft'));
+        const stLabel = ({
+          pending_approval: '待审批',
+          approved: '已上市场',
+          rejected: '已驳回',
+          market_offline: '市场下线',
+        })[st] || st;
+        const tags = (item.tags || []).map((tag) => `<span class="data-tag">${escapeHtml(tag)}</span>`).join('');
+        const canApprove = admin && (st === 'pending_approval' || st === 'rejected' || st === 'market_offline');
+        const canReject = admin && (st === 'pending_approval' || st === 'approved');
+        const canOffline = admin && st === 'approved';
+        const canOnline = admin && st === 'market_offline';
+        return `
+          <article class="approval-card is-${stClass}">
+            <div class="approval-card-main">
+              <div class="approval-card-title">
+                <strong>${escapeHtml(item.name)}</strong>
+                <span class="approval-status ${stClass}">${stLabel}</span>
+                <span class="market-type-tag market-type-${escapeHtml(item.resource_type)}">${escapeHtml(typeLabel)}</span>
+              </div>
+              <p>${escapeHtml(item.description || '无说明')}</p>
+              <div class="approval-card-chips">
+                <span class="approval-chip">提交人 ${escapeHtml(item.owner_username || '-')}</span>
+                <span class="approval-chip">v${escapeHtml(item.version || '1.0')}</span>
+                <span class="approval-chip">源 ${escapeHtml(item.source_id || '-')}</span>
+              </div>
+              <div class="ds-tag-row" style="margin-top:8px">${tags || '<span class="approval-chip">无业务标签</span>'}</div>
+            </div>
+            <div class="approval-card-actions">
+              ${canApprove ? `<button class="approval-action-btn approve" type="button" data-market-approve="approve" data-id="${item.id}">批准</button>` : ''}
+              ${canReject ? `<button class="approval-action-btn reject" type="button" data-market-approve="reject" data-id="${item.id}">驳回</button>` : ''}
+              ${canOffline ? `<button class="approval-action-btn" type="button" data-market-approve="offline" data-id="${item.id}">市场下线</button>` : ''}
+              ${canOnline ? `<button class="approval-action-btn approve" type="button" data-market-approve="online" data-id="${item.id}">市场再上线</button>` : ''}
             </div>
           </article>`;
       }).join('');
@@ -7448,6 +11020,7 @@ export function initApp() {
     syncPlatformRoleUi();
     const activeTab = document.querySelector('#panel-permission .perm-tab.active')?.dataset.permTab || 'approval';
     if (activeTab === 'approval') loadApprovalList();
+    if (activeTab === 'market') loadMarketApprovalList();
     if (activeTab === 'users') initUsersPanel();
     if (activeTab === 'audit') renderApprovalAuditList();
   }
@@ -8086,6 +11659,58 @@ export function initApp() {
   });
   document.getElementById('refreshApprovalBtn')?.addEventListener('click', loadApprovalList);
   document.getElementById('approvalStatusFilter')?.addEventListener('change', loadApprovalList);
+  document.getElementById('refreshMarketApprovalBtn')?.addEventListener('click', loadMarketApprovalList);
+  document.getElementById('marketApprovalTypeFilter')?.addEventListener('change', loadMarketApprovalList);
+  document.getElementById('marketApprovalStatusFilter')?.addEventListener('change', loadMarketApprovalList);
+  document.getElementById('marketApprovalList')?.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-market-approve]');
+    if (!btn) return;
+    const id = btn.dataset.id;
+    const action = btn.dataset.marketApprove;
+    try {
+      btn.disabled = true;
+      if (action === 'approve') await marketApi('/' + id + '/approve', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      else if (action === 'reject') {
+        const note = prompt('驳回原因（可选）') || '';
+        await marketApi('/' + id + '/reject', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ note }) });
+      } else if (action === 'offline') await marketApi('/' + id + '/offline', { method: 'POST' });
+      else if (action === 'online') await marketApi('/' + id + '/online', { method: 'POST' });
+      showAppToast('操作成功', 'ok');
+      await loadMarketApprovalList();
+      refreshSharedMarketCatalog().catch(() => {});
+    } catch (error) {
+      showAppToast(error.message || '操作失败', 'error');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  document.getElementById('agentMarketGrid')?.addEventListener('click', async (event) => {
+    const btn = event.target.closest('.btn-install-shared-agent');
+    if (!btn || btn.disabled) return;
+    try {
+      btn.disabled = true;
+      const result = await installFromMarket(btn.dataset.listingId);
+      showAppToast(result.message || 'Agent 已安装', 'ok');
+      initAgentPanel();
+    } catch (error) {
+      btn.disabled = false;
+      showAppToast('安装失败：' + (error.message || error), 'error');
+    }
+  });
+  document.getElementById('datasourceMarketGrid')?.addEventListener('click', async (event) => {
+    const btn = event.target.closest('.btn-install-shared-skill, .btn-install-shared-datasource');
+    if (!btn || btn.disabled) return;
+    try {
+      btn.disabled = true;
+      const result = await installFromMarket(btn.dataset.listingId);
+      showAppToast(result.message || '数据源已安装', 'ok');
+      renderDatasourceMarket();
+      await loadDataSourcesFromApi();
+    } catch (error) {
+      btn.disabled = false;
+      showAppToast('安装失败：' + (error.message || error), 'error');
+    }
+  });
   document.getElementById('auditSearchInput')?.addEventListener('input', debounce(renderApprovalAuditList, 180));
   document.getElementById('exportAuditBtn')?.addEventListener('click', () => {
     let rows = [];
@@ -8319,12 +11944,14 @@ export function initApp() {
     get initSkillPanel() { return typeof initSkillPanel === 'function' ? initSkillPanel : null; },
     get initAgentPanel() { return typeof initAgentPanel === 'function' ? initAgentPanel : null; },
     get initToolPanel() { return typeof initToolPanel === 'function' ? initToolPanel : null; },
+    get initSandboxPanel() { return typeof initSandboxPanel === 'function' ? initSandboxPanel : null; },
     get loadPipelines() { return typeof loadPipelines === 'function' ? loadPipelines : null; },
     get initPermissionPanel() { return typeof initPermissionPanel === 'function' ? initPermissionPanel : null; },
     get initUsersPanel() { return typeof initUsersPanel === 'function' ? initUsersPanel : null; },
     get initAuthzPanel() { return typeof initAuthzPanel === 'function' ? initAuthzPanel : null; },
     get initGatewayAdminPanel() { return typeof initGatewayAdminPanel === 'function' ? initGatewayAdminPanel : null; },
     get initGatewayUsagePanel() { return typeof initGatewayUsagePanel === 'function' ? initGatewayUsagePanel : null; },
+    get initChatTracePanel() { return typeof initChatTracePanel === 'function' ? initChatTracePanel : null; },
     openPermissionUsersTab,
     isPlatformAdmin,
     hasCapability,

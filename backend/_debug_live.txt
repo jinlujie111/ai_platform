@@ -1,0 +1,9 @@
+﻿defaults {'queryType': 'page', 'source': ''}
+req [{"name": "statisMonth", "type": "string", "required": true, "comment": "账单月份"}, {"name": "compCode", "type": "string", "required": false, "comment": "供应商代码"}, {"name": "product_code", "type": "string", "required": false, "comment": ""}, {"name": "queryType", "type": "string", "required": true, "comment": "all=全量；page=分页"}, {"name": "currentPage", "type": "int", "required": false, "comment": "当前页数"}, {"name": "pageSize", "type": "int", "required": false, "comment": "每页条数"}]
+catalog id custom page 50
+prepared {'statisMonth': '202601', 'queryType': 'page', 'currentPage': 1, 'pageSize': 50} 50000 120.0
+rc 443 total 443 pages 9 trunc False
+agg {'cost_sum': 9698136.2274, 'cost_row_count': 443, 'cost_by_statis_month': {'202601': 9698136.2274}, 'month_field': 'statis_month', 'note': '按月合计只读响应字段（如 statis_month），不用请求入参名 statisMonth。作答请用 aggregates.cost_sum / cost_by_statis_month，禁止用样例 rows 手工加总。'}
+manual 9698136.2274 n 443
+months {'202601': 443}
+ALL rc 443 agg {'cost_sum': 13706626.2638, 'cost_row_count': 443, 'cost_by_statis_month': {'202601': 13706626.2638}, 'month_field': 'statis_month', 'note': '按月合计只读响应字段（如 statis_month），不用请求入参名 statisMonth。作答请用 aggregates.cost_sum / cost_by_statis_month，禁止用样例 rows 手工加总。'} manual 13706626.2638

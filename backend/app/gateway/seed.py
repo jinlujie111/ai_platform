@@ -61,7 +61,7 @@ def _ensure_model(
         upstream_model=upstream_model,
         price_prompt_per_1k=price_prompt,
         price_completion_per_1k=price_completion,
-        is_active=1,
+        is_active=0,
     )
     db.add(row)
     db.flush()

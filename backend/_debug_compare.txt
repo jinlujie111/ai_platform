@@ -1,0 +1,11 @@
+﻿page n 443 unique 315
+all n 443 unique 443
+only page 0
+only all 128
+intersection 315
+page sum 9698136.2274 min -8830.2 max 817343.1112
+all sum 13706626.2638 min -8830.2 max 834538.38
+sample only all [{'comp_name_thrid': '上海大智慧财汇数据科技有限公司', 'statis_month': '202601', 'cost': 6.0, 'comp_code': 'Q33', 'product_code': 'q33_jdgfrz', 'product_name': 'q33_司法冻结-公司公告'}, {'comp_name_thrid': '阿里云计算有限公司', 'statis_month': '202601', 'cost': 193454.0219, 'comp_code': 'aly', 'product_code': 'al_fincustprod4073101', 'product_name': 'al_风控定制产品4073101'}, {'comp_name_thrid': '恒智普惠（武汉）数字科技有限公司', 'statis_month': '202601', 'cost': 622.1299, 'comp_code': 'hz', 'product_code': 'hz_txantifraudv6l', 'product_name': 'hz_反欺诈评分v6低利率'}, {'comp_name_thrid': '锦安数科（北京）科技有限公司', 'statis_month': '202601', 'cost': 164729.8368, 'comp_code': 'jask', 'product_code': 'a62_fincustprod4120401', 'product_name': 'a62_风控定制产品4120401'}, {'comp_name_thrid': '企查查科技股份有限公司', 'statis_month': '202601', 'cost': 77.0, 'comp_code': 'qcc', 'product_code': 'qcc_jueq3', 'product_name': 'qcc_企业司法协助信息v3'}]
+sample only page []
+same id different cost count 104
+diff samples [(('hz', 'hz_fincustprod4040106', '202601'), 0.74, 0.37, 2, 1), (('dzkj', 'perfrisk_basefeature2022062001', '202601'), 0.12, 0.06, 2, 1), (('sm', 'sm_bankfour', '202601'), 63445.7596, 31722.8798, 2, 1), (('qcc', 'qcc_risk3', '202601'), 9.0, 3.0, 3, 1), (('dzkj', 'a01_basefeature2021081304', '202601'), 0.12, 0.06, 2, 1)]

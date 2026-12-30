@@ -10,6 +10,20 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
 from ..models import DataSource
+from .api_datasource import (
+    DEFAULT_TIMEOUT,
+    describe_virtual_table,
+    invoke_api,
+    is_api_datasource,
+    list_virtual_tables,
+    test_api_connection,
+)
+from .cli_datasource import (
+    is_cli_datasource,
+    list_cli_virtual_tables,
+    run_cli,
+    probe_cli_connection,
+)
 
 SUPPORTED_SQL_TYPES = {"mysql", "postgres", "postgresql"}
 READONLY_PREFIXES = ("select", "with", "show", "describe", "desc", "explain")
@@ -94,10 +108,19 @@ def assert_readonly_sql(sql: str, *, default_limit: int = 100) -> str:
     return compact
 
 
-def test_connection(ds: DataSource) -> dict[str, Any]:
+def test_connection(
+    ds: DataSource,
+    params: dict[str, Any] | None = None,
+    *,
+    max_rows: int = 5,
+) -> dict[str, Any]:
+    if is_api_datasource(ds.type):
+        return test_api_connection(ds, params=params, max_rows=max_rows)
+    if is_cli_datasource(ds.type):
+        return probe_cli_connection(ds, max_rows=max(5, int(max_rows or 5)))
     if not is_sql_datasource(ds.type):
         raise ValueError(
-            f"类型 {ds.type} 暂不支持连通测试，请改用 MySQL / PostgreSQL"
+            f"类型 {ds.type} 暂不支持连通测试，请改用 HTTP 接口 / CLI / MySQL / PostgreSQL"
         )
     engine = create_datasource_engine(ds)
     try:
@@ -109,6 +132,13 @@ def test_connection(ds: DataSource) -> dict[str, Any]:
 
 
 def run_readonly_query(ds: DataSource, sql: str, *, max_rows: int = 100) -> dict[str, Any]:
+    if is_api_datasource(ds.type):
+        raise ValueError(
+            "接口数据源不支持 SQL，请使用 query_api_datasource，"
+            "并传入 statisMonth 等接口参数。"
+        )
+    if is_cli_datasource(ds.type):
+        raise ValueError("CLI 数据源不支持 SQL，请使用 invoke_cli_datasource 执行命令。")
     safe_sql = assert_readonly_sql(sql, default_limit=max_rows)
     engine = create_datasource_engine(ds)
     try:
@@ -173,6 +203,10 @@ def is_query_only(ds: DataSource) -> bool:
 
 
 def assert_writable(ds: DataSource, *, role: str = "该数据源") -> None:
+    if is_api_datasource(ds.type):
+        raise ValueError(f"{role}「{ds.name}」为 HTTP 接口数据源，仅支持查询，不能作为写入目标。")
+    if is_cli_datasource(ds.type):
+        raise ValueError(f"{role}「{ds.name}」为 CLI 数据源，仅支持查询，不能作为写入目标。")
     if is_query_only(ds):
         raise ValueError(
             f"{role}「{ds.name}」已开启仅查询权限，禁止写入/装载操作。"
@@ -181,6 +215,10 @@ def assert_writable(ds: DataSource, *, role: str = "该数据源") -> None:
 
 
 def run_execute_sql(ds: DataSource, sql: str) -> dict[str, Any]:
+    if is_api_datasource(ds.type):
+        raise ValueError("接口数据源为只读，不能执行写入 SQL")
+    if is_cli_datasource(ds.type):
+        raise ValueError("CLI 数据源为只读，不能执行写入 SQL")
     assert_writable(ds, role="目标数据源")
     safe_sql = assert_write_sql(sql)
     engine = create_datasource_engine(ds)
@@ -284,7 +322,40 @@ def transfer_query_to_table(
         engine.dispose()
 
 
+def query_api_datasource(
+    ds: DataSource,
+    params: dict[str, Any] | None = None,
+    *,
+    max_rows: int = 100,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    if not is_api_datasource(ds.type):
+        raise ValueError("该数据源不是 HTTP 接口类型，请改用 run_readonly_sql 或 invoke_cli_datasource")
+    return invoke_api(
+        ds,
+        params or {},
+        max_rows=max_rows,
+        timeout=DEFAULT_TIMEOUT if timeout is None else timeout,
+    )
+
+
+def invoke_cli_datasource(
+    ds: DataSource,
+    *,
+    extra_args: list[str] | None = None,
+    max_rows: int = 5000,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    if not is_cli_datasource(ds.type):
+        raise ValueError("该数据源不是 CLI 类型，请改用 query_api_datasource 或 run_readonly_sql")
+    return run_cli(ds, extra_args=extra_args, max_rows=max_rows, timeout=timeout)
+
+
 def list_tables(ds: DataSource, *, limit: int = 100) -> dict[str, Any]:
+    if is_api_datasource(ds.type):
+        return list_virtual_tables(ds)
+    if is_cli_datasource(ds.type):
+        return list_cli_virtual_tables(ds)
     kind = dialect_name(ds.type)
     if kind == "mysql":
         sql = (
@@ -304,6 +375,24 @@ def list_tables(ds: DataSource, *, limit: int = 100) -> dict[str, Any]:
 
 
 def describe_table(ds: DataSource, table_name: str, schema: str | None = None) -> dict[str, Any]:
+    if is_api_datasource(ds.type):
+        return describe_virtual_table(ds, table_name)
+    if is_cli_datasource(ds.type):
+        return {
+            "ok": True,
+            "sql": "",
+            "columns": ["column_name", "data_type", "comment"],
+            "rows": [
+                {
+                    "column_name": "line_or_json_fields",
+                    "data_type": "dynamic",
+                    "comment": "CLI 标准输出解析后的动态字段；JSON 对象键会成为列名",
+                }
+            ],
+            "row_count": 1,
+            "truncated": False,
+            "message": "CLI 输出结构取决于命令结果，请直接 invoke_cli_datasource 查看。",
+        }
     table = (table_name or "").strip()
     if not table or not re.match(r"^[A-Za-z0-9_\.]+$", table):
         raise ValueError("表名不合法")

@@ -34,6 +34,7 @@ from .schemas import (
 from .services.embedding import embed_texts
 from .services.knowledge import document_path, index_document, retrieve
 from .services.parsers import SUPPORTED_EXTENSIONS
+from .services.data_tags import tags_from_db, tags_to_db
 from .services.vector_store import (
     create_client,
     delete_document_points,
@@ -180,6 +181,8 @@ def _kb_out(db: Session, kb: KnowledgeBase) -> KnowledgeBaseOut:
         select(func.count(Chunk.id)).where(Chunk.knowledge_base_id == kb.id)
     ) or 0
     data = {column.name: getattr(kb, column.name) for column in kb.__table__.columns}
+    data.pop("owner_id", None)
+    data["tags"] = tags_from_db(data.get("tags"))
     return KnowledgeBaseOut(**data, document_count=document_count, chunk_count=chunk_count)
 
 
@@ -209,6 +212,7 @@ def create_knowledge_base(
         raise HTTPException(status_code=422, detail="切片重叠必须小于切片大小")
     data = _dump(payload)
     data["owner_id"] = user.id
+    data["tags"] = tags_to_db(data.pop("tags", None))
     value = KnowledgeBase(**data)
     db.add(value)
     try:
@@ -238,6 +242,8 @@ def update_knowledge_base(
 ):
     value = _get_kb(db, knowledge_base_id, user, manage=True)
     updates = _dump(payload, exclude_unset=True)
+    if "tags" in updates:
+        updates["tags"] = tags_to_db(updates.get("tags"))
     chunk_size = updates.get("chunk_size", value.chunk_size)
     chunk_overlap = updates.get("chunk_overlap", value.chunk_overlap)
     if chunk_overlap >= chunk_size:

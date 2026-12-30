@@ -35,6 +35,7 @@ class KnowledgeBase(Base):
     chroma_collection: Mapped[str] = mapped_column(String(200), default="ai_platform_knowledge")
     top_k: Mapped[int] = mapped_column(Integer, default=5)
     score_threshold: Mapped[float] = mapped_column(Float, default=0.5)
+    tags: Mapped[str] = mapped_column(Text, default="[]")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
@@ -94,12 +95,13 @@ class DataSource(Base):
     )
     name: Mapped[str] = mapped_column(String(200), unique=True, index=True)
     type: Mapped[str] = mapped_column(String(64), index=True)
-    host: Mapped[str] = mapped_column(String(255))
+    host: Mapped[str] = mapped_column(String(500))
     port: Mapped[str] = mapped_column(String(16), default="")
     database: Mapped[str] = mapped_column(String(200), default="")
     username: Mapped[str] = mapped_column(String(200), default="")
     password: Mapped[str] = mapped_column(Text, default="")
-    extra: Mapped[str] = mapped_column(String(500), default="")
+    extra: Mapped[str] = mapped_column(Text, default="")
+    tags: Mapped[str] = mapped_column(Text, default="[]")
     # 1 = 仅查询（禁止写入）；新建默认开启，存量迁移默认 0
     query_only: Mapped[int] = mapped_column(Integer, default=1)
     status: Mapped[str] = mapped_column(String(32), default="idle")
@@ -348,7 +350,10 @@ class ModelDefinition(Base):
     # CNY per 1K tokens
     price_prompt_per_1k: Mapped[float] = mapped_column(Float, default=0.0)
     price_completion_per_1k: Mapped[float] = mapped_column(Float, default=0.0)
-    is_active: Mapped[int] = mapped_column(Integer, default=1)
+    is_active: Mapped[int] = mapped_column(Integer, default=0)
+    last_test_ok: Mapped[int] = mapped_column(Integer, default=0)
+    last_test_fingerprint: Mapped[str] = mapped_column(String(200), default="")
+    last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
@@ -422,3 +427,119 @@ class UsageLedger(Base):
     # web_chat | feishu | agent | api_key | test
     source: Mapped[str] = mapped_column(String(32), default="web_chat", index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class ChatTurnLog(Base):
+    """One user chat turn: input/output + ordered flow stages with durations."""
+
+    __tablename__ = "chat_turn_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    conversation_id: Mapped[str] = mapped_column(String(120), default="", index=True)
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    username: Mapped[str] = mapped_column(String(64), default="", index=True)
+    input_message: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT(), "mysql"), default="")
+    output_answer: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT(), "mysql"), default="")
+    flow_json: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT(), "mysql"), default="[]")
+    total_duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(32), default="ok", index=True)
+    error: Mapped[str] = mapped_column(Text, default="")
+    model: Mapped[str] = mapped_column(String(200), default="")
+    provider: Mapped[str] = mapped_column(String(64), default="")
+    agent_id: Mapped[str] = mapped_column(String(120), default="")
+    agent_name: Mapped[str] = mapped_column(String(200), default="")
+    # plain | agent | rag | rag_agent
+    path: Mapped[str] = mapped_column(String(32), default="plain", index=True)
+    sources_json: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT(), "mysql"), default="[]")
+    tool_traces_json: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT(), "mysql"), default="[]")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class AgentOrchestrationRun(Base):
+    """One multi-agent orchestration (supervisor → workers → reduce/QA)."""
+
+    __tablename__ = "agent_orchestration_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    conversation_id: Mapped[str] = mapped_column(String(120), default="", index=True)
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    status: Mapped[str] = mapped_column(String(32), default="ok", index=True)
+    mode: Mapped[str] = mapped_column(String(32), default="parallel")
+    input_message: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT(), "mysql"), default="")
+    final_answer: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT(), "mysql"), default="")
+    plan_json: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT(), "mysql"), default="{}")
+    flow_json: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT(), "mysql"), default="[]")
+    qa_json: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT(), "mysql"), default="{}")
+    total_duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+    nodes: Mapped[list["AgentOrchestrationNode"]] = relationship(
+        back_populates="run", cascade="all, delete-orphan", order_by="AgentOrchestrationNode.id"
+    )
+
+
+class AgentOrchestrationNode(Base):
+    """Per-node record inside an orchestration run."""
+
+    __tablename__ = "agent_orchestration_nodes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("agent_orchestration_runs.id", ondelete="CASCADE"), index=True
+    )
+    node_key: Mapped[str] = mapped_column(String(64), default="")
+    node_type: Mapped[str] = mapped_column(String(32), default="")  # top_manager|domain_supervisor|supervisor|worker|reduce|qa
+    agent_id: Mapped[str] = mapped_column(String(120), default="")
+    agent_name: Mapped[str] = mapped_column(String(200), default="")
+    status: Mapped[str] = mapped_column(String(32), default="ok")
+    goal: Mapped[str] = mapped_column(Text, default="")
+    output_text: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT(), "mysql"), default="")
+    detail_json: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT(), "mysql"), default="{}")
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str] = mapped_column(Text, default="")
+
+    run: Mapped[AgentOrchestrationRun] = relationship(back_populates="nodes")
+
+
+class MarketListing(Base):
+    """Shared publish request / market catalog entry for skill/mcp/agent/datasource."""
+
+    __tablename__ = "market_listings"
+    __table_args__ = (
+        UniqueConstraint(
+            "resource_type",
+            "owner_id",
+            "source_id",
+            name="uq_market_listing_owner_source",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # skill | mcp | agent | datasource
+    resource_type: Mapped[str] = mapped_column(String(32), index=True)
+    owner_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    owner_username: Mapped[str] = mapped_column(String(64), default="")
+    source_id: Mapped[str] = mapped_column(String(120), default="", index=True)
+    name: Mapped[str] = mapped_column(String(200), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    version: Mapped[str] = mapped_column(String(32), default="1.0")
+    payload: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT(), "mysql"), default="{}")
+    tags: Mapped[str] = mapped_column(Text, default="[]")
+    # pending_approval | approved | rejected | market_offline
+    publish_status: Mapped[str] = mapped_column(String(32), default="pending_approval", index=True)
+    reviewed_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    review_note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )

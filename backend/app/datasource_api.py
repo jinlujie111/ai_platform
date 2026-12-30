@@ -1,7 +1,12 @@
 """FastAPI routes for datasource management and read-only SQL."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+import os
+import tempfile
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -18,12 +23,19 @@ from .models import DataSource, User
 from .services.secret_box import encrypt_secret
 from .schemas import (
     DataSourceCreate,
+    DataSourceInvokeRequest,
     DataSourceOut,
     DataSourceQueryRequest,
+    DataSourceTestInvokeRequest,
     DataSourceTestRequest,
     DataSourceUpdate,
 )
 from .services import datasource as ds_service
+from .services.api_datasource import is_api_datasource, list_catalogs
+from .services.api_doc_extract import extract_catalog_from_file
+from .services.cli_datasource import is_cli_datasource
+from .services.data_tags import tags_from_db, tags_to_db
+from .services.parsers import API_DOC_EXTENSIONS
 
 router = APIRouter(
     prefix="/api/datasources",
@@ -71,6 +83,7 @@ def _out(ds: DataSource) -> DataSourceOut:
         database=ds.database or "",
         username=ds.username or "",
         extra=ds.extra or "",
+        tags=tags_from_db(getattr(ds, "tags", None)),
         query_only=bool(getattr(ds, "query_only", 0)),
         status=ds.status or "idle",
         last_error=ds.last_error or "",
@@ -86,6 +99,59 @@ def _apply_status(db: Session, ds: DataSource, *, ok: bool, error: str = "") -> 
     db.add(ds)
     db.commit()
     db.refresh(ds)
+
+
+@router.get("/catalogs")
+def list_datasource_catalogs(user: User = Depends(require_usable_user)):
+    return {"ok": True, "catalogs": list_catalogs()}
+
+
+@router.post("/catalogs/extract-from-doc")
+async def extract_catalog_from_doc(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_usable_user),
+):
+    """Upload an API interface document; AI (or heuristic fallback) fills a custom catalog draft."""
+    filename = (file.filename or "api_doc").strip()
+    ext = Path(filename).suffix.lower()
+    if ext not in API_DOC_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的文档类型。请上传：{', '.join(sorted(API_DOC_EXTENSIONS))}",
+        )
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="文件为空")
+    max_bytes = int(os.getenv("MAX_UPLOAD_BYTES", str(50 * 1024 * 1024)))
+    if len(raw) > max_bytes:
+        raise HTTPException(status_code=400, detail="文件过大")
+
+    suffix = ext or ".txt"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as handle:
+            handle.write(raw)
+            tmp_path = Path(handle.name)
+        draft = await extract_catalog_from_file(
+            db,
+            path=tmp_path,
+            user_id=user.id,
+            is_admin=(user.role == "admin"),
+            use_ai=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"文档识别失败：{exc}") from exc
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    return {"ok": True, "draft": draft, "filename": filename}
 
 
 @router.get("", response_model=list[DataSourceOut])
@@ -111,10 +177,15 @@ def create_datasource(
     user: User = Depends(require_usable_user),
 ):
     data = _dump(payload)
-    data["query_only"] = _as_flag(data.get("query_only", True))
+    if is_api_datasource(data.get("type")) or is_cli_datasource(data.get("type")):
+        data["query_only"] = 1
+    else:
+        data["query_only"] = _as_flag(data.get("query_only", True))
     data["owner_id"] = user.id
     if data.get("password"):
         data["password"] = encrypt_secret(data["password"])
+    if "tags" in data:
+        data["tags"] = tags_to_db(data.get("tags"))
     value = DataSource(**data)
     db.add(value)
     try:
@@ -138,8 +209,14 @@ def update_datasource(
         data.pop("password")
     elif "password" in data and data.get("password"):
         data["password"] = encrypt_secret(data["password"])
-    if "query_only" in data:
+    if is_api_datasource(data.get("type", value.type)) or is_cli_datasource(
+        data.get("type", value.type)
+    ):
+        data["query_only"] = 1
+    elif "query_only" in data:
         data["query_only"] = _as_flag(data.get("query_only"))
+    if "tags" in data:
+        data["tags"] = tags_to_db(data.get("tags"))
     for key, item in data.items():
         setattr(value, key, item)
     try:
@@ -176,19 +253,30 @@ def test_datasource_payload(payload: DataSourceTestRequest,
         extra=payload.extra or "",
     )
     try:
-        return ds_service.test_connection(temp)
+        result = ds_service.test_connection(temp, params=payload.params)
+        if not result.get("ok"):
+            return JSONResponse(result, status_code=422)
+        return result
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc) or "连接失败")
 
 
 @router.post("/{datasource_id}/test")
-def test_datasource(datasource_id: int, db: Session = Depends(get_db),
+def test_datasource(
+    datasource_id: int,
+    payload: DataSourceTestInvokeRequest | None = None,
+    db: Session = Depends(get_db),
     user: User = Depends(require_usable_user),
 ):
     value = _get_ds(db, datasource_id, user)
+    params = (payload.params if payload else {}) or {}
+    max_rows = payload.max_rows if payload else 5
     try:
-        result = ds_service.test_connection(value)
-        _apply_status(db, value, ok=True)
+        result = ds_service.test_connection(value, params=params, max_rows=max_rows)
+        ok = bool(result.get("ok"))
+        _apply_status(db, value, ok=ok, error="" if ok else (result.get("message") or "测试不通过"))
+        if not ok:
+            return JSONResponse(result, status_code=422)
         return result
     except Exception as exc:
         _apply_status(db, value, ok=False, error=str(exc))
@@ -209,6 +297,23 @@ def query_datasource(
     except Exception as exc:
         _apply_status(db, value, ok=False, error=str(exc))
         raise HTTPException(status_code=502, detail=str(exc) or "查询失败")
+
+
+@router.post("/{datasource_id}/invoke")
+def invoke_datasource(
+    datasource_id: int, payload: DataSourceInvokeRequest, db: Session = Depends(get_db),
+    user: User = Depends(require_usable_user),
+):
+    value = _get_ds(db, datasource_id, user)
+    try:
+        result = ds_service.query_api_datasource(
+            value, payload.params or {}, max_rows=payload.max_rows
+        )
+        _apply_status(db, value, ok=True)
+        return result
+    except Exception as exc:
+        _apply_status(db, value, ok=False, error=str(exc))
+        raise HTTPException(status_code=502, detail=str(exc) or "接口调用失败")
 
 
 @router.get("/{datasource_id}/tables")

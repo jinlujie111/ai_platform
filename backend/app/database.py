@@ -88,6 +88,32 @@ def _migrate_datasource_query_only_column() -> None:
             )
 
 
+def _migrate_datasource_api_columns() -> None:
+    """Widen host/extra so HTTP API URLs and catalog JSON can be stored."""
+    if not DATABASE_URL.startswith("mysql"):
+        return
+    with engine.begin() as conn:
+        for stmt in (
+            "ALTER TABLE data_sources MODIFY host VARCHAR(500)",
+            "ALTER TABLE data_sources MODIFY extra TEXT",
+        ):
+            try:
+                conn.exec_driver_sql(stmt)
+            except Exception:
+                pass
+
+
+def _migrate_datasource_tags_column() -> None:
+    """Add data tags JSON list on data_sources for Agent / API matching."""
+    with engine.begin() as conn:
+        _add_column_if_missing(
+            conn,
+            "data_sources",
+            "tags",
+            "ALTER TABLE data_sources ADD COLUMN tags TEXT",
+        )
+
+
 def _migrate_pipeline_step_sync_engine() -> None:
     """Add sync_engine to pipeline_steps. Existing rows default to mysql (in-app)."""
     if not DATABASE_URL.startswith("sqlite"):
@@ -149,6 +175,12 @@ def _migrate_owner_and_security_columns() -> None:
             "must_change_password",
             "ALTER TABLE users ADD COLUMN must_change_password INTEGER DEFAULT 0",
         )
+        _add_column_if_missing(
+            conn,
+            "knowledge_bases",
+            "tags",
+            "ALTER TABLE knowledge_bases ADD COLUMN tags TEXT",
+        )
 
 
 def _backfill_owner_ids() -> None:
@@ -197,17 +229,64 @@ def _migrate_plaintext_datasource_passwords() -> None:
         db.close()
 
 
+def _apply_mysql55_utf8mb4_compat() -> None:
+    """MySQL 5.5 utf8mb4 indexes need DYNAMIC/COMPRESSED + innodb_large_prefix."""
+    if not DATABASE_URL.startswith("mysql"):
+        return
+    with engine.begin() as conn:
+        for stmt in (
+            "SET GLOBAL innodb_file_per_table=1",
+            "SET GLOBAL innodb_file_format=Barracuda",
+            "SET GLOBAL innodb_file_format_max=Barracuda",
+            "SET GLOBAL innodb_large_prefix=1",
+        ):
+            try:
+                conn.exec_driver_sql(stmt)
+            except Exception:
+                # May lack SUPER privilege or already set; create_all will surface real errors.
+                pass
+    for table in Base.metadata.tables.values():
+        table.dialect_options["mysql"]["row_format"] = "DYNAMIC"
+
+
+def _migrate_model_definition_test_columns() -> None:
+    """Record last connection test so logical models can activate only after pass."""
+    with engine.begin() as conn:
+        _add_column_if_missing(
+            conn,
+            "model_definitions",
+            "last_test_ok",
+            "ALTER TABLE model_definitions ADD COLUMN last_test_ok INTEGER DEFAULT 0",
+        )
+        _add_column_if_missing(
+            conn,
+            "model_definitions",
+            "last_test_fingerprint",
+            "ALTER TABLE model_definitions ADD COLUMN last_test_fingerprint VARCHAR(200) DEFAULT ''",
+        )
+        _add_column_if_missing(
+            conn,
+            "model_definitions",
+            "last_tested_at",
+            "ALTER TABLE model_definitions ADD COLUMN last_tested_at DATETIME NULL",
+        )
+
+
 def init_db() -> None:
     from . import models  # noqa: F401
     from .auth_api import ensure_admin_password_policy, seed_default_admin
     from .gateway.seed import seed_gateway_defaults
 
+    _apply_mysql55_utf8mb4_compat()
     Base.metadata.create_all(bind=engine)
     _migrate_sqlite_vector_columns()
     _migrate_pipeline_schedule_columns()
     _migrate_datasource_query_only_column()
+    _migrate_datasource_api_columns()
+    _migrate_datasource_tags_column()
     _migrate_pipeline_step_sync_engine()
     _migrate_owner_and_security_columns()
+    _migrate_model_definition_test_columns()
     db = SessionLocal()
     try:
         seed_default_admin(db)

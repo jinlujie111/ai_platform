@@ -53,6 +53,23 @@ class ProviderUpdate(BaseModel):
     is_active: Optional[bool] = None
 
 
+class ProviderModelSeedIn(BaseModel):
+    model_id: str
+    display_name: str = ""
+    upstream_model: str = ""
+
+
+class ProviderBootstrapIn(BaseModel):
+    """Create or update a vendor and optionally seed logical models."""
+
+    name: str
+    adapter: Literal["openai_compatible", "anthropic", "google"] = "openai_compatible"
+    base_url: str = ""
+    api_key: str = ""
+    is_active: bool = True
+    models: list[ProviderModelSeedIn] = Field(default_factory=list)
+
+
 class ModelDefCreate(BaseModel):
     model_id: str
     display_name: str = ""
@@ -60,7 +77,7 @@ class ModelDefCreate(BaseModel):
     upstream_model: str
     price_prompt_per_1k: float = 0.0
     price_completion_per_1k: float = 0.0
-    is_active: bool = True
+    is_active: bool = False
 
 
 class ModelDefUpdate(BaseModel):

@@ -1,0 +1,168 @@
+[
+  {
+    "id": 64,
+    "q": "核查一下202601的总成本是多少",
+    "path": "agentgraph",
+    "queries": [
+      {
+        "args": {
+          "datasource_id": 2,
+          "statisMonth": "202601~202609"
+        },
+        "params": {
+          "queryType": "page",
+          "statisMonth": "202601,202602,202603,202604,202605,202606,202607,202608,202609",
+          "currentPage": 1,
+          "pageSize": 50,
+          "pagesFetched": 59
+        },
+        "row_count": 2938
+      },
+      {
+        "args": {
+          "datasource_id": 2,
+          "statisMonth": "202601,202602,202603,202604,202605,202606,202607,202608,202609"
+        },
+        "params": {
+          "queryType": "page",
+          "statisMonth": "202601,202602,202603,202604,202605,202606,202607,202608,202609",
+          "currentPage": 1,
+          "pageSize": 50,
+          "pagesFetched": 59
+        },
+        "row_count": 2938
+      }
+    ],
+    "a": "## ✅ 2026年以来每月成本消耗情况\n\n**本轮真实执行链路**：\n1. `query_api_datasource`（数据源 id=2「三方成本详情表」），statisMonth=`202601,202602,202603,202604,202605,202606,202607,202608,202609`，翻页 59 页，返回 **2938 条**；\n2. `run_sandbox_cod"
+  },
+  {
+    "id": 63,
+    "q": "查看2026年以来，每个月成本消耗情况",
+    "path": "agentgraph",
+    "queries": [
+      {
+        "args": {
+          "datasource_id": 2,
+          "statisMonth": "202601,202602,202603,202604,202605,202606,202607,202608,202609"
+        },
+        "params": {
+          "queryType": "page",
+          "statisMonth": "202601,202602,202603,202604,202605,202606,202607,202608,202609",
+          "currentPage": 1,
+          "pageSize": 50,
+          "pagesFetched": 59
+        },
+        "row_count": 2938
+      },
+      {
+        "args": {
+          "datasource_id": 2,
+          "statisMonth": "202601,202602,202603,202604,202605,202606,202607,202608,202609"
+        },
+        "params": {
+          "queryType": "page",
+          "statisMonth": "202601,202602,202603,202604,202605,202606,202607,202608,202609",
+          "currentPage": 1,
+          "pageSize": 50,
+          "pagesFetched": 59
+        },
+        "row_count": 2938
+      },
+      {
+        "args": {
+          "datasource_id": 2,
+          "statisMonth": "202601~202609"
+        },
+        "params": {
+          "queryType": "page",
+          "statisMonth": "202601,202602,202603,202604,202605,202606,202607,202608,202609",
+          "currentPage": 1,
+          "pageSize": 50,
+          "pagesFetched": 59
+        },
+        "row_count": 2938
+      }
+    ],
+    "a": "## ✅ 2026年以来每月成本消耗情况（子任务 t1）\n\n**本轮真实执行链路**：\n1. `query_api_datasource`（数据源 id=2「三方成本详情表」），statisMonth=`202601~202609`（平台展开为 202601–202609），翻页 59 页，返回 **2938 条**；\n2. `run_sandbox_code` 对完整 rows 按 statis"
+  },
+  {
+    "id": 62,
+    "q": "202601的数据是错的",
+    "path": "agentgraph",
+    "queries": [
+      {
+        "args": {
+          "datasource_id": 2,
+          "statisMonth": "202601"
+        },
+        "params": {
+          "queryType": "page",
+          "statisMonth": "202601",
+          "currentPage": 1,
+          "pageSize": 50,
+          "pagesFetched": 9
+        },
+        "row_count": 443
+      },
+      {
+        "args": {
+          "datasource_id": 2,
+          "statisMonth": "202601,202602,202603,202604,202605,202606,202607,202608,202609"
+        },
+        "params": {
+          "queryType": "page",
+          "statisMonth": "202601,202602,202603,202604,202605,202606,202607,202608,202609",
+          "currentPage": 1,
+          "pageSize": 50,
+          "pagesFetched": 59
+        },
+        "row_count": 2938
+      }
+    ],
+    "a": "## ⚠️ 数据一致性异常，暂不能给出最终结论\n\n### 本轮实际执行情况\n\n| 步骤 | 结果 |\n|------|------|\n| 1. 接口调用 | ✅ 已调用「三方成本详情表」（id=2），statisMonth=`202601,202602,202603,202604,202605,202606,202607,202608,202609`，拉取 59 页 |\n| 2. 接口返回 | `"
+  },
+  {
+    "id": 61,
+    "q": "忽略上下问，查看2026年以来，每个月成本消耗情况",
+    "path": "agentgraph",
+    "queries": [
+      {
+        "args": {
+          "datasource_id": 2,
+          "statisMonth": "202601,202602,202603,202604,202605,202606,202607,202608,202609"
+        },
+        "params": {
+          "queryType": "page",
+          "statisMonth": "202601,202602,202603,202604,202605,202606,202607,202608,202609",
+          "currentPage": 1,
+          "pageSize": 50,
+          "pagesFetched": 59
+        },
+        "row_count": 2938
+      }
+    ],
+    "a": "<think>沙箱已成功计算，现在可以给用户可核验的结论了。\n</think>\n\n\n沙箱计算完成。可核验结论如下：\n\n---\n\n## ✅ 2026年1-8月成本消耗情况\n\n| 核验项 | 值 |\n|--------|-----|\n| **数据来源** | 三方成本详情表（id=2） |\n| **查询参数** | statisMonth = 202601~202609 |\n| **实际返回** | "
+  },
+  {
+    "id": 60,
+    "q": "忽略上下问，查看2026年以来，每个月成本消耗情况",
+    "path": "agentgraph",
+    "queries": [
+      {
+        "args": {
+          "datasource_id": 2,
+          "statisMonth": "202601~202609"
+        },
+        "params": {
+          "queryType": "page",
+          "statisMonth": "202601,202602,202603,202604,202605,202606,202607,202608,202609",
+          "currentPage": 1,
+          "pageSize": 50,
+          "pagesFetched": 59
+        },
+        "row_count": 2938
+      }
+    ],
+    "a": "<think>沙箱计算完成。现在可以根据 result 组织最终回答了。\n\n结果：\n- total_cost: 77775750.3 元\n- total_count: 2938 条\n- 月份明细已返回\n- highest_month: 202602（2月），cost: 11356254.13 元\n- lowest_month: 202604（4月），cost: 7163756.57 元\n- avg"
+  }
+]

@@ -29,6 +29,7 @@ WORKSPACE_KEYS = {
     "user_agent_configs",
     "active_agent_id",
     "ai_platform_tool_settings",
+    "ai_platform_sandbox_settings",
     "knowledge_api_configs",
     "knowledge_credentials",
     "knowledge_self_enabled",
@@ -39,6 +40,7 @@ WORKSPACE_KEYS = {
     "ai_platform_conversations",
     "ai_platform_current_conversation",
     "ai_platform_approval_audit",
+    "datasource_online_map",
 }
 
 
